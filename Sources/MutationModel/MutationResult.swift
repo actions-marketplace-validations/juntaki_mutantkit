@@ -22,6 +22,17 @@ public struct TestOutcomeSummary: Codable, Sendable, Hashable {
         self.failingTests = failingTests
         self.durationSeconds = durationSeconds
     }
+
+    /// Tests the run counted but neither passed nor failed (skipped). Derived, so the stored shape is unchanged.
+    public var notRun: Int { max(0, total - passed - failed) }
+
+    /// What a passing run may say about its tests: "all N tests passed" only when none were skipped,
+    /// otherwise the passed count against the total with the skips named. Never claims a skipped test passed.
+    public var passingPhrase: String {
+        notRun == 0
+            ? "all \(total) tests passed"
+            : "\(passed) of \(total) tests passed, \(notRun) skipped"
+    }
 }
 
 /// Where a `MutationResult` came from in *this* run.
@@ -448,8 +459,14 @@ public struct BatchExecutionSummary: Codable, Sendable {
     /// in `batchCount` — every mutant in it still needs a result — but never
     /// ran `runBatch`, so there is no real duration to record for it.
     public let batchDurations: [Double]
+    /// Set only on a merged report when some shards did not record batch
+    /// execution: the figures then cover just the recording shards.
+    public let shardCoverage: ShardCoverage?
 
-    public init(batchCount: Int, totalConfigurations: Int, batchDurations: [Double] = []) {
+    public init(
+        batchCount: Int, totalConfigurations: Int, batchDurations: [Double] = [], shardCoverage: ShardCoverage? = nil
+    ) {
+        self.shardCoverage = shardCoverage
         self.batchCount = batchCount
         self.totalConfigurations = totalConfigurations
         self.averageConfigurationsPerBatch = batchCount == 0 ? 0 : Double(totalConfigurations) / Double(batchCount)
@@ -457,7 +474,7 @@ public struct BatchExecutionSummary: Codable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case batchCount, totalConfigurations, averageConfigurationsPerBatch, batchDurations
+        case batchCount, totalConfigurations, averageConfigurationsPerBatch, batchDurations, shardCoverage
     }
 
     /// `batchDurations` postdates this type the same way the per-mutant
@@ -470,6 +487,20 @@ public struct BatchExecutionSummary: Codable, Sendable {
         totalConfigurations = try container.decode(Int.self, forKey: .totalConfigurations)
         averageConfigurationsPerBatch = try container.decode(Double.self, forKey: .averageConfigurationsPerBatch)
         batchDurations = try container.decodeIfPresent([Double].self, forKey: .batchDurations) ?? []
+        shardCoverage = try container.decodeIfPresent(ShardCoverage.self, forKey: .shardCoverage)
+    }
+}
+
+/// On a merged report's execution block: how many of the merged shards
+/// recorded it. Present only when some did not, which makes the block's
+/// numbers a lower bound over the shards that recorded it, never the whole run.
+public struct ShardCoverage: Codable, Sendable, Hashable {
+    public let recordedShards: Int
+    public let totalShards: Int
+
+    public init(recordedShards: Int, totalShards: Int) {
+        self.recordedShards = recordedShards
+        self.totalShards = totalShards
     }
 }
 
@@ -529,10 +560,14 @@ public struct ExecutionStrategyReport: Codable, Sendable, Hashable {
     /// should sum to `fallbackCount`; a caller reading only the old field for
     /// "the whole fallback breakdown" was always reading a partial one.
     public let plannerFallbackReasonCounts: [String: Int]?
+    /// Set only on a merged report when some shards did not record a strategy:
+    /// the counts above then cover just the recording shards.
+    public let shardCoverage: ShardCoverage?
 
     public init(
         requested: ExecutionMode, effectiveCount: Int, fallbackCount: Int, degradationReason: String? = nil,
-        fallbackReasonCounts: [String: Int]? = nil, plannerFallbackReasonCounts: [String: Int]? = nil
+        fallbackReasonCounts: [String: Int]? = nil, plannerFallbackReasonCounts: [String: Int]? = nil,
+        shardCoverage: ShardCoverage? = nil
     ) {
         self.requested = requested
         self.effectiveCount = effectiveCount
@@ -540,6 +575,7 @@ public struct ExecutionStrategyReport: Codable, Sendable, Hashable {
         self.degradationReason = degradationReason
         self.fallbackReasonCounts = fallbackReasonCounts
         self.plannerFallbackReasonCounts = plannerFallbackReasonCounts
+        self.shardCoverage = shardCoverage
     }
 }
 
@@ -547,6 +583,39 @@ public struct ExecutionStrategyReport: Codable, Sendable, Hashable {
 public struct RunReport: Codable, Sendable {
     public let schemaVersion: Int
     public let planID: String
+    /// `MutationPlan.workUnitID` of the exact work set this report covers: a
+    /// shard's, a subset's, or — for a merged report — the whole plan's.
+    /// `planID` alone names only the parent, which every shard shares. `nil`
+    /// for a report written before this field existed (legacy: the work set
+    /// is unknown, never assumed).
+    public let workUnitID: String?
+    /// The work units whose results this report carries, sorted: the set a
+    /// result's `mutationRef.workUnitID` must belong to. A plain run: just
+    /// `workUnitID`. A merged report: the shard work units the merge recorded
+    /// (results keep their shard's stamp, which differs from the whole plan's
+    /// `workUnitID`). A hybrid run: the whole plan's plus the isolated
+    /// fallback portion's own. `nil` for a report written before this field
+    /// existed: the admissible set is unknown, never assumed.
+    public let resultWorkUnitIDs: [String]?
+    /// `MutationPlan.configurationHash` of the plan this report ran against, so a
+    /// merge can refuse a shard of another plan's configuration. It is the plan's
+    /// recorded hash, not a hash of the run-time settings (an execution-only edit
+    /// between `plan` and `run` is not visible here). `nil` for a report written
+    /// before this field existed (unknown, never assumed).
+    public let configurationHash: String?
+    /// `Configuration.runtimeIdentityHash` of the (profile-unresolved) configuration this
+    /// run executed with: the verdict-affecting execution settings (timeouts,
+    /// verification and confirmation policy, coverage/batching/incremental
+    /// switches, test selection), which an edit between `plan` and `run` — or
+    /// between two shards' runs — changes without touching the plan's
+    /// `configurationHash`. A shard merge refuses reports whose value differs.
+    /// `nil` for a report written before this field existed, or by a path that
+    /// did not record it: unknown, never assumed equal.
+    public let runtimeConfigurationHash: String?
+    /// `ExecutionImplementationVersion.current` of the build that produced the
+    /// verdicts. Shards measured by different execution implementations are not
+    /// comparable. `nil` for a legacy report.
+    public let executionImplementationVersion: Int?
     public let startedAt: Date
     public let finishedAt: Date
     public let projectRoot: String
@@ -585,6 +654,9 @@ public struct RunReport: Codable, Sendable {
     /// had a result. Such a report is a progress snapshot, never a finished
     /// measurement: it has no score and fails integrity by construction.
     public let interruption: RunInterruption?
+    /// Where the run's fixed cost went (instrumented rebuild, chunk builds), from this process's timing spans.
+    /// Observation only; `nil` when the run recorded none, and for a merged or older report.
+    public let fixedCostTiming: FixedCostTiming?
 
     /// The only real construction path (the authoritative verdict pipeline, second review
     /// round): `ledger`, not a plain `[MutationResult]`, so a caller cannot
@@ -598,6 +670,11 @@ public struct RunReport: Codable, Sendable {
     /// ledger, not independent authoritative state.
     public init(
         planID: String,
+        workUnitID: String? = nil,
+        resultWorkUnitIDs: [String]? = nil,
+        configurationHash: String? = nil,
+        runtimeConfigurationHash: String? = nil,
+        executionImplementationVersion: Int? = nil,
         startedAt: Date,
         finishedAt: Date,
         projectRoot: String,
@@ -613,6 +690,11 @@ public struct RunReport: Codable, Sendable {
         self.interruption = interruption
         schemaVersion = SchemaVersion.result
         self.planID = planID
+        self.workUnitID = workUnitID
+        self.resultWorkUnitIDs = resultWorkUnitIDs.map { Array(Set($0)).sorted() }
+        self.configurationHash = configurationHash
+        self.runtimeConfigurationHash = runtimeConfigurationHash
+        self.executionImplementationVersion = executionImplementationVersion
         self.startedAt = startedAt
         self.finishedAt = finishedAt
         self.projectRoot = projectRoot
@@ -626,6 +708,7 @@ public struct RunReport: Codable, Sendable {
         self.executionStrategy = executionStrategy
         self.operationalIssues = operationalIssues
         evidenceArchive = nil
+        fixedCostTiming = nil
     }
 
     public func encoded() throws -> Data {
@@ -650,14 +733,20 @@ public struct RunReport: Codable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case schemaVersion, planID, startedAt, finishedAt, projectRoot, toolchain, baseline, results, integrity, score,
-             batchExecution, executionStrategy, operationalIssues, evidenceArchive, interruption
+        case schemaVersion, planID, workUnitID, resultWorkUnitIDs, configurationHash, runtimeConfigurationHash,
+             executionImplementationVersion, startedAt, finishedAt, projectRoot, toolchain, baseline, results, integrity,
+             score, batchExecution, executionStrategy, operationalIssues, evidenceArchive, interruption, fixedCostTiming
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         schemaVersion = try container.decode(Int.self, forKey: .schemaVersion)
         planID = try container.decode(String.self, forKey: .planID)
+        workUnitID = try container.decodeIfPresent(String.self, forKey: .workUnitID)
+        resultWorkUnitIDs = try container.decodeIfPresent([String].self, forKey: .resultWorkUnitIDs)
+        configurationHash = try container.decodeIfPresent(String.self, forKey: .configurationHash)
+        runtimeConfigurationHash = try container.decodeIfPresent(String.self, forKey: .runtimeConfigurationHash)
+        executionImplementationVersion = try container.decodeIfPresent(Int.self, forKey: .executionImplementationVersion)
         startedAt = try container.decode(Date.self, forKey: .startedAt)
         finishedAt = try container.decode(Date.self, forKey: .finishedAt)
         projectRoot = try container.decode(String.self, forKey: .projectRoot)
@@ -673,6 +762,7 @@ public struct RunReport: Codable, Sendable {
         operationalIssues = try container.decodeIfPresent([OperationalIssue].self, forKey: .operationalIssues) ?? []
         evidenceArchive = try container.decodeIfPresent(EvidenceArchiveReference.self, forKey: .evidenceArchive)
         interruption = try container.decodeIfPresent(RunInterruption.self, forKey: .interruption)
+        fixedCostTiming = try container.decodeIfPresent(FixedCostTiming.self, forKey: .fixedCostTiming)
     }
 }
 

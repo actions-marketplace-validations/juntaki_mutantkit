@@ -1,5 +1,6 @@
 import Foundation
 import MutationExecution
+import MutationModel
 
 //
 // Extracted from `XcodeBuildAdapter.swift` as part of the execution-engine
@@ -40,7 +41,7 @@ struct StaleAppUninstaller: Sendable {
     /// verbatim.
     func uninstall(
         artifact: BuildArtifact, from lease: SimulatorLease,
-        report: (String) -> Void = { FileHandle.standardError.write(Data($0.utf8)) }
+        report: (String) -> Void = { StderrDiagnostics.write($0) }
     ) async -> Outcome {
         guard let xctestrun = artifact.xctestrunPath else { return .ready }
         for bundleID in Self.bundleIdentifiers(inXCTestRun: xctestrun) {
@@ -99,7 +100,7 @@ struct StaleAppUninstaller: Sendable {
         let captured = OutputRedactor.redactAndTruncate(result.combinedOutput, limit: 400)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard captured.isEmpty else { return captured }
-        return "simctl exited \(result.exitCode) without writing any diagnostic output"
+        return "simctl exited \(result.exitStatusDescription) without writing any diagnostic output"
     }
 
     /// The exact text `uninstall` reports for a genuine failure — a pure

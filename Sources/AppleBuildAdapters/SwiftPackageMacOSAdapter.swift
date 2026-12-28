@@ -3,6 +3,7 @@ import MutationExecution
 import MutationModel
 import SwiftCoreOperators
 import SwiftFrontend
+import SwiftPMToolchain
 
 /// Builds and tests a Swift package on the host with `swift build` / `swift test`.
 ///
@@ -17,10 +18,17 @@ public struct SwiftPackageMacOSAdapter: Sendable {
     /// finds the scratch root its shared module cache lives under. `nil`
     /// means a project-only layout: the workspace is the container.
     let sandboxLayout: SandboxLayout?
+    /// How many jobs each `swift build` / `swift test` this adapter launches may use.
+    let jobBudget: JobBudget
 
     public init(configuration: Configuration, sandboxLayout: SandboxLayout? = nil) {
+        self.init(configuration: configuration, sandboxLayout: sandboxLayout, cores: ProcessInfo.processInfo.activeProcessorCount)
+    }
+
+    init(configuration: Configuration, sandboxLayout: SandboxLayout?, cores: Int) {
         self.configuration = configuration
         self.sandboxLayout = sandboxLayout
+        self.jobBudget = JobBudget(execution: configuration.execution, cores: cores)
     }
 
     /// Where SwiftPM leaves the test bundles.
@@ -53,9 +61,15 @@ extension SwiftPackageMacOSAdapter: BuildAdapter {
     }
 
     /// The mutated source is already on disk in this workspace, so a mutant build
-    /// is the same command as the baseline's.
+    /// is the same command as the baseline's. The build must be shown to have compiled the mutated file
+    /// (`CompiledSourceWitness`): an incremental build that skipped it links the previous mutant's object.
     public func buildMutant(_ mutation: AppliedMutation, in workspace: URL) async throws -> BuildArtifact {
-        try await buildWithSharedCacheRecovery(in: workspace)
+        let source = workspace.appendingPathComponent(mutation.point.file)
+        let buildRoot = resolvedWorkspace(workspace).appendingPathComponent(".build", isDirectory: true)
+        let before = CompiledSourceWitness.observe(source: source, buildRoot: buildRoot)
+        let artifact = try await buildWithSharedCacheRecovery(in: workspace)
+        try CompiledSourceWitness.requireCompiled(source: source, buildRoot: buildRoot, since: before, command: artifact.command)
+        return artifact
     }
 
     /// Real build, plus -- only when `sharedModuleCache` is on and the
@@ -92,22 +106,30 @@ extension SwiftPackageMacOSAdapter: BuildAdapter {
     /// exact guard this rests on.
     ///
     /// Retries at most once: a second cache-implicated failure after an
-    /// already-fresh, already-emptied cache is not cache staleness by this
+    /// already-fresh cache generation is not cache staleness by this
     /// heuristic's own definition (a fresh cache cannot be *stale*), so the
     /// retry's own failure -- whatever it is -- propagates as the real,
     /// final answer rather than looping.
-    private func buildWithSharedCacheRecovery(in workspace: URL) async throws -> BuildArtifact {
-        guard let cachePath = try await resolvedModuleCachePath(for: workspace) else {
-            return try await build(in: workspace, extraArguments: [])
+    ///
+    /// `baseArguments` are the build's own extra arguments (a schemata chunk's linker arguments); they are passed on
+    /// every attempt, including the private-cache fallback. The module-cache arguments are appended only while a
+    /// shared cache path is in use.
+    private func buildWithSharedCacheRecovery(in workspace: URL, baseArguments: [String] = []) async throws -> BuildArtifact {
+        guard let cachePath = try await resolvedModuleCachePath(for: workspace, baseArguments: baseArguments) else {
+            return try await build(in: workspace, extraArguments: baseArguments)
         }
-        let extraArguments = Self.moduleCacheArguments(for: cachePath)
 
         do {
-            return try await build(in: workspace, extraArguments: extraArguments)
+            return try await build(in: workspace, extraArguments: baseArguments + Self.moduleCacheArguments(for: cachePath))
         } catch let failure as BuildFailure {
             guard Self.isLikelySharedModuleCacheCorruption(failure, cachePath: cachePath) else { throw failure }
-            await SharedModuleCacheNamespace.shared.forceRemove(cachePath)
-            return try await build(in: workspace, extraArguments: extraArguments)
+            // Never delete: other builds may be using this generation. Move to
+            // the next one; with none left the run stops using a shared cache, and this
+            // build retries once with the sandbox's own private cache.
+            guard let freshPath = await SharedModuleCacheNamespace.shared.rollover(past: cachePath) else {
+                return try await build(in: workspace, extraArguments: baseArguments)
+            }
+            return try await build(in: workspace, extraArguments: baseArguments + Self.moduleCacheArguments(for: freshPath))
         }
     }
 
@@ -184,21 +206,19 @@ extension SwiftPackageMacOSAdapter: BuildAdapter {
 
     /// This build's shared module cache directory -- see
     /// `SharedModuleCacheNamespace` for the real toolchain fingerprinting
-    /// and once-per-run reset behind it -- or `nil` when the flag is off,
-    /// meaning "today's default: a private cache nested inside this
+    /// and run-private ownership behind it -- or `nil` when the flag is off
+    /// or this run could not establish a cache, meaning "today's default: a private cache nested inside this
     /// sandbox's own `.build`".
     ///
-    /// Deliberately never called from `buildSchemataChunk`: the flag's
-    /// safety case (every mutant needs only the module set the baseline
-    /// build already warmed, because a mutation never changes an import)
-    /// was checked against the isolated backend's build shape, not
-    /// schemata's.
+    /// Also used by `buildSchemataChunk`: a lowered chunk adds only the runtime archive's linker arguments and
+    /// source text, never an import of a module the baseline build did not already warm (the runtime is a static
+    /// archive linked through `SwiftPMLinkerInjector`, not a Swift module import).
     ///
     /// The scratch root comes from the layout, never from the workspace's
     /// parent directory: a workspace nested in its container would
     /// otherwise put a cache inside every container. A workspace that is
     /// not where the layout says fails the build as infrastructure.
-    private func resolvedModuleCachePath(for workspace: URL) async throws -> URL? {
+    private func resolvedModuleCachePath(for workspace: URL, baseArguments: [String]) async throws -> URL? {
         guard configuration.execution.sharedModuleCache else { return nil }
         let scratchRoot: URL
         do {
@@ -210,13 +230,26 @@ extension SwiftPackageMacOSAdapter: BuildAdapter {
                 kind: .infrastructure,
                 diagnosis: "The shared module cache has no scratch root for this build: \(error)",
                 command: CommandRecording.record(
-                    executable: ToolPaths.xcrun, arguments: ["swift", "build", "--build-tests"],
+                    executable: ToolPaths.swift.executable, arguments: buildArguments(extraArguments: baseArguments),
                     workingDirectory: workspace, result: nil
                 ),
                 output: ""
             )
         }
         return await SharedModuleCacheNamespace.shared.moduleCachePath(scratchRoot: scratchRoot, workingDirectory: workspace)
+    }
+
+    /// The `swift build` command line of every baseline, mutant and schemata-chunk build.
+    func buildArguments(extraArguments: [String]) -> [String] {
+        ToolPaths.swiftBuilding(
+            ["build", "--build-tests"] + jobBudget.swiftArguments(coverage: false)
+                + HostToolchain.disableIndexStoreArguments() + extraArguments
+        )
+    }
+
+    /// The start of every `swift test` command line: `-j` is the coverage phase's share while measuring coverage.
+    func testArgumentsPrefix(enableCoverage: Bool) -> [String] {
+        ToolPaths.swiftBuilding(["test"] + jobBudget.swiftArguments(coverage: enableCoverage))
     }
 
     private func build(in rawWorkspace: URL, extraArguments: [String] = []) async throws -> BuildArtifact {
@@ -226,12 +259,15 @@ extension SwiftPackageMacOSAdapter: BuildAdapter {
         // `--build-tests` so the test bundle exists before `swift test --skip-build`
         // runs. Without it the test step would silently rebuild, and the build and
         // test timings — which drive the adaptive mutant timeout — would be wrong.
-        let arguments = ["swift", "build", "--build-tests"] + extraArguments
+        //
+        // `--disable-index-store` skips writing the IDE index, which no test or verdict reads; it only costs
+        // build time.
+        let arguments = buildArguments(extraArguments: extraArguments)
 
         let result: ProcessResult
         do {
             result = try await ProcessSupervisor.run(
-                executable: ToolPaths.xcrun,
+                executable: ToolPaths.swift.executable,
                 arguments: arguments,
                 workingDirectory: workspace,
                 timeoutSeconds: configuration.timeouts.baselineSeconds,
@@ -242,7 +278,7 @@ extension SwiftPackageMacOSAdapter: BuildAdapter {
                 kind: .infrastructure,
                 diagnosis: "Could not launch the Swift toolchain: \(error)",
                 command: CommandRecording.record(
-                    executable: ToolPaths.xcrun,
+                    executable: ToolPaths.swift.executable,
                     arguments: arguments,
                     workingDirectory: workspace,
                     result: nil
@@ -252,7 +288,7 @@ extension SwiftPackageMacOSAdapter: BuildAdapter {
         }
 
         let command = CommandRecording.record(
-            executable: ToolPaths.xcrun,
+            executable: ToolPaths.swift.executable,
             arguments: arguments,
             workingDirectory: workspace,
             result: result
@@ -263,9 +299,11 @@ extension SwiftPackageMacOSAdapter: BuildAdapter {
         }
 
         let products = productsDirectory(in: workspace)
+        let fingerprint = TestProductHasher.hash(productsDirectory: products, workspaceRoot: workspace)
         return BuildArtifact(
             productsDirectory: products,
-            productHash: TestProductHasher.hash(productsDirectory: products, workspaceRoot: workspace),
+            productHash: fingerprint?.content,
+            productInventory: fingerprint?.inventory,
             // SwiftPM does not produce one; `swift test` needs no such handoff.
             xctestrunPath: nil,
             command: command
@@ -292,9 +330,9 @@ extension SwiftPackageMacOSAdapter: SchemataBuildable {
             try SchemataSourceWriter.write(source, in: workspace)
         }
 
-        let located = try SchemataRuntimeLibraryLocator.locate(for: .macOS)
+        let located = try SchemataRuntimeLibraryLocator.locate(for: .host)
         let linkerArguments = SwiftPMLinkerInjector.extraArguments(archivePath: located.archivePath)
-        return try await build(in: workspace, extraArguments: linkerArguments)
+        return try await buildWithSharedCacheRecovery(in: workspace, baseArguments: linkerArguments)
     }
 
     public func resolveSchemataBuildReceipt(
@@ -382,11 +420,24 @@ extension SwiftPackageMacOSAdapter: TestAdapter {
         // every mutant is still compared against an uninstrumented reference.
         // Mutants are never built with coverage, so the comparison stays
         // apples-to-apples.
-        try await runTests(
-            in: workspace,
-            timeoutSeconds: timeoutSeconds,
-            enableCoverage: configuration.execution.measureCoverage
-        )
+        //
+        // The baseline's own build runs alone and gets every core (`JobBudget.withConcurrency`), but this *test*
+        // run keeps the jobs a mutant's run gets: its measured duration is what mutant timeouts are calibrated
+        // from, so it must not become shorter than what a mutant run needs at its own `-j`. (Without coverage
+        // `swift test --skip-build` compiles nothing, so `-j` does not change it either way; with coverage it
+        // always had every core.)
+        try await atMutantRunJobs {
+            try await runTests(
+                in: workspace,
+                timeoutSeconds: timeoutSeconds,
+                enableCoverage: configuration.execution.measureCoverage
+            )
+        }
+    }
+
+    /// Runs `body` with the build/test job count a mutant's run gets, whatever phase this is called from.
+    func atMutantRunJobs<Result: Sendable>(_ body: () async throws -> Result) async rethrows -> Result {
+        try await JobBudget.$concurrentInvocations.withValue(nil, operation: body)
     }
 
     public func runMutant(
@@ -423,7 +474,39 @@ extension SwiftPackageMacOSAdapter: TestAdapter {
         return flags
     }
 
-    private func runTests(
+    /// The `swift test` parallelism flags for one invocation.
+    ///
+    /// SwiftPM writes the XCTest half of the xunit report only in parallel
+    /// mode; without it an XCTest failure has no structured record at all. So
+    /// an ordinary run always asks for parallel mode, but with a single XCTest
+    /// worker: one XCTest runs at a time, as in a serial run, and the report
+    /// names each XCTest that failed. Parallel mode runs every XCTest in its
+    /// own process, so a test that only passes after another test left state
+    /// behind fails here; the baseline runs with the same flags, so such a
+    /// test turns the baseline red instead of killing mutants.
+    ///
+    /// `tests.parallel: true` keeps its own meaning (`--parallel`, SwiftPM's
+    /// default worker count). Coverage runs get neither: their profile data
+    /// is collected per invocation, and splitting one invocation into one
+    /// process per test is not what that collection was built for.
+    ///
+    /// `serialTests` (a per-unit coverage run) asks for `--no-parallel`, even under `tests.parallel`: the tests of a suite
+    /// and the cases of one parameterized test must run one after another, or the lines the unit executes vary from run
+    /// to run and so would the covering sets built from them.
+    static func swiftTestParallelismFlags(parallel: Bool, enableCoverage: Bool, serialTests: Bool = false) -> [String] {
+        if enableCoverage, serialTests { return ["--no-parallel"] }
+        if parallel { return ["--parallel"] }
+        if enableCoverage { return [] }
+        return ["--parallel", "--num-workers", "1"]
+    }
+
+    /// Whether an invocation built with `swiftTestParallelismFlags` asks
+    /// SwiftPM for the XCTest xunit report.
+    static func requestsXCTestReport(parallel: Bool, enableCoverage: Bool, serialTests: Bool = false) -> Bool {
+        swiftTestParallelismFlags(parallel: parallel, enableCoverage: enableCoverage, serialTests: serialTests).contains("--parallel")
+    }
+
+    func runTests(
         in rawWorkspace: URL,
         timeoutSeconds: Double,
         enableCoverage: Bool = false,
@@ -431,7 +514,8 @@ extension SwiftPackageMacOSAdapter: TestAdapter {
         extraEnvironment: [String: String] = [:],
         testFilters: [String]? = nil,
         reliableExpectedTestCount: Int? = nil,
-        scratchPath: URL? = nil
+        scratchPath: URL? = nil,
+        serialTests: Bool = false
     ) async throws -> TestRunResult {
         // Resolved only for an ordinary sandboxed run (`scratchPath == nil`);
         // a `scratchPath` call already passes an explicitly-resolved
@@ -470,7 +554,7 @@ extension SwiftPackageMacOSAdapter: TestAdapter {
         // from its second iteration on — pass both flags together. `nil`
         // reproduces the exact pre-existing either/or default: skip only when
         // coverage is off.
-        var arguments = ["swift", "test"]
+        var arguments = testArgumentsPrefix(enableCoverage: enableCoverage)
         arguments.append(contentsOf: Self.swiftTestBuildFlags(enableCoverage: enableCoverage, skipBuild: skipBuild))
         arguments.append(contentsOf: ["--xunit-output", xunitOutput.path])
 
@@ -484,14 +568,9 @@ extension SwiftPackageMacOSAdapter: TestAdapter {
             arguments.append(contentsOf: ["--package-path", workspace.path, "--scratch-path", scratchPath.path])
         }
 
-        // Opt-in only. SwiftPM writes the XCTest half of the xunit report only in
-        // parallel mode, so this is the difference between having per-test counts
-        // and not — but a parallel-unsafe suite flakes, and a flake during a
-        // mutant's run is recorded as that mutant being killed. Losing counts is
-        // visible; an inflated score is not.
-        if configuration.tests.parallel {
-            arguments.append("--parallel")
-        }
+        arguments.append(contentsOf: Self.swiftTestParallelismFlags(
+            parallel: configuration.tests.parallel, enableCoverage: enableCoverage, serialTests: serialTests
+        ))
 
         // `testFilters` narrows to a specific set of tests (per-test coverage
         // measurement, `TestSelecting.runMutant`'s selected-test narrowing);
@@ -513,7 +592,7 @@ extension SwiftPackageMacOSAdapter: TestAdapter {
                 ? ProcessInfo.processInfo.environment
                 : ProcessInfo.processInfo.environment.merging(extraEnvironment) { _, new in new }
             result = try await ProcessSupervisor.run(
-                executable: ToolPaths.xcrun,
+                executable: ToolPaths.swift.executable,
                 arguments: arguments,
                 workingDirectory: workspace,
                 environment: environment,
@@ -525,18 +604,20 @@ extension SwiftPackageMacOSAdapter: TestAdapter {
                 status: .infrastructureFailure,
                 summary: nil,
                 command: CommandRecording.record(
-                    executable: ToolPaths.xcrun,
+                    executable: ToolPaths.swift.executable,
                     arguments: arguments,
                     workingDirectory: workspace,
                     result: nil
                 ),
                 resultArtifactPath: nil,
-                diagnosis: "Could not launch the Swift toolchain: \(error)"
+                diagnosis: "Could not launch the Swift toolchain: \(error)",
+                // No process was launched, so none can have escaped.
+                cleanupVerified: true
             )
         }
 
         let command = CommandRecording.record(
-            executable: ToolPaths.xcrun,
+            executable: ToolPaths.swift.executable,
             arguments: arguments,
             workingDirectory: workspace,
             result: result
@@ -544,7 +625,10 @@ extension SwiftPackageMacOSAdapter: TestAdapter {
 
         return Self.classify(
             result: result, command: command, xunitOutput: xunitOutput,
-            reliableExpectedTestCount: reliableExpectedTestCount
+            reliableExpectedTestCount: reliableExpectedTestCount,
+            xctestReportRequested: Self.requestsXCTestReport(
+                parallel: configuration.tests.parallel, enableCoverage: enableCoverage, serialTests: serialTests
+            )
         )
     }
 
@@ -582,6 +666,10 @@ extension SwiftPackageMacOSAdapter: PackageManifestConfirmationRetesting {
 
 // MARK: - Schemata test
 
+extension SwiftPackageMacOSAdapter: SchemataClonedWorkspaceTestable {
+    public var runsSchemataTokensInClonedWorkspaces: Bool { true }
+}
+
 extension SwiftPackageMacOSAdapter: SchemataTestable {
     /// Reuses the exact `swift test --skip-build` invocation shape
     /// `runMutant` already uses — no rebuild, no extra linker flags needed
@@ -596,7 +684,20 @@ extension SwiftPackageMacOSAdapter: SchemataTestable {
         environment: [String: String],
         selectedTests: Set<TestIdentifier>?
     ) async throws -> TestRunResult {
-        try await runTests(
+        let started = ContinuousClock.now
+        switch await runSelectedTestsDirectly(
+            in: workspace, timeoutSeconds: timeoutSeconds, extraEnvironment: environment, selectedTests: selectedTests
+        ) {
+        case let .result(direct): return direct
+        case .discarded:
+            return try await rerunAfterDiscardedDirectRun(
+                in: workspace, timeoutSeconds: timeoutSeconds, since: started, extraEnvironment: environment,
+                selectedTests: selectedTests
+            )
+        case .unavailable: break
+        }
+        let swiftTestStart = GateTimingRecorder.shared.now()
+        let result = try await runTests(
             in: workspace,
             timeoutSeconds: timeoutSeconds,
             enableCoverage: false,
@@ -604,18 +705,37 @@ extension SwiftPackageMacOSAdapter: SchemataTestable {
             testFilters: Self.testFilterArguments(for: selectedTests),
             reliableExpectedTestCount: Self.reliableExpectedCount(for: selectedTests)
         )
+        await GateTimingRecorder.shared.record("test.swiftTest.run", start: swiftTestStart)
+        return result
     }
 }
 
 // MARK: - Coverage
 
 extension SwiftPackageMacOSAdapter: CoverageMeasuring {
+    /// The per-test pass's first unit writes into the same codecov directory this reads.
+    public var readCoverageSurvivesPerTestPass: Bool { false }
+
     public func readCoverage(in workspace: URL, projectRoot: URL) async -> CoverageMap? {
         // SwiftPM writes codecov JSON under `.build/<arch>/<build>/codecov/`.
         // `.build/debug` is normally a symlink; resolving it is what makes
         // the enumerator actually descend. Resolved via
         // `resolvedWorkspace(_:)` since that's where the build actually ran.
-        let buildDir = productsDirectory(in: resolvedWorkspace(workspace)).resolvingSymlinksInPath()
+        await readCoverage(
+            productsDirectory: productsDirectory(in: resolvedWorkspace(workspace)), projectRoot: workspace
+        )
+    }
+
+    /// Reads the codecov JSON under `productsDirectory`, which is not necessarily the sandbox's own
+    /// build directory: a concurrent measurement slot has a clone of it. `projectRoot` is still the
+    /// sandbox, because the paths in the report were recorded where the build ran, not in the clone.
+    ///
+    /// `scope`, when given, is the files the caller will ask about (see `TestSelecting.measurePerTestCoverage`):
+    /// the all-bundles export is restricted to them.
+    func readCoverage(
+        productsDirectory: URL, projectRoot: URL, scope: Set<String>? = nil, warnings: CoverageWarningOnce = CoverageWarningOnce()
+    ) async -> CoverageMap? {
+        let buildDir = productsDirectory.resolvingSymlinksInPath()
         let codecovDir = buildDir.appendingPathComponent("codecov", isDirectory: true)
         // Codecov paths are absolute, rooted at the sandbox where the build
         // ran. The plan uses repo-relative paths, and the sandbox is a
@@ -623,8 +743,27 @@ extension SwiftPackageMacOSAdapter: CoverageMeasuring {
         // `workspace` prefix (not `resolvedWorkspace(workspace)` or the
         // caller's `projectRoot`) keeps whatever `project.path` prefix the
         // plan itself expects.
-        await SwiftPMTestBundleCoverageExport.refresh(productsDirectory: buildDir, codecovDirectory: codecovDir)
-        return SourceCoverageReader.read(directory: codecovDir, projectRoot: workspace)
+        // SwiftPM's own file covers only the bundle it chose. When the all-bundles export cannot be
+        // completed, what is left in the directory is partial (or stale) and is never read as
+        // evidence: no coverage, so callers fall back to the full suite and say why.
+        let sources = scope.map { $0.sorted().map { projectRoot.appendingPathComponent($0) } }
+        switch await SwiftPMTestBundleCoverageExport.refresh(
+            productsDirectory: buildDir, codecovDirectory: codecovDir, sources: sources
+        ) {
+        case let .incomplete(reason):
+            warnings.warn(
+                "warning: coverage is incomplete (\(reason)); no test selection is narrowed from it.\n"
+            )
+            return nil
+        case let .exported(skipped), let .notNeeded(skipped):
+            if !skipped.isEmpty {
+                warnings.warn(
+                    "warning: ignored test bundle(s) with no executable: \(skipped.joined(separator: ", ")); "
+                        + "they cannot run, so the coverage of the others is complete.\n"
+                )
+            }
+        }
+        return SourceCoverageReader.read(directory: codecovDir, projectRoot: projectRoot)
     }
 }
 
@@ -659,7 +798,7 @@ extension SwiftPackageMacOSAdapter: TestSelecting {
     /// call site that turns a `Set<TestIdentifier>?` into filter arguments
     /// (`TestSelecting.runMutant` above, `SchemataTestable.runSchemataToken`
     /// below) so the rule can never drift between the two.
-    fileprivate static func testFilterArguments(for selectedTests: Set<TestIdentifier>?) -> [String]? {
+    static func testFilterArguments(for selectedTests: Set<TestIdentifier>?) -> [String]? {
         selectedTests.flatMap { $0.isEmpty ? nil : $0.map(\.swiftTestFilterArgument) }
     }
 
@@ -671,7 +810,7 @@ extension SwiftPackageMacOSAdapter: TestSelecting {
     /// absence proves nothing under the default configuration); a mixed
     /// selection is left unchecked rather than guessing which half of a
     /// merged count to trust.
-    fileprivate static func reliableExpectedCount(for selectedTests: Set<TestIdentifier>?) -> Int? {
+    static func reliableExpectedCount(for selectedTests: Set<TestIdentifier>?) -> Int? {
         guard let selectedTests, !selectedTests.isEmpty,
               selectedTests.allSatisfy(\.isSwiftTestingShaped) else { return nil }
         return selectedTests.count
@@ -680,11 +819,17 @@ extension SwiftPackageMacOSAdapter: TestSelecting {
     public func measurePerTestCoverage(
         artifact: BuildArtifact,
         in workspace: URL,
-        timeoutSeconds: Double
+        timeoutSeconds: Double,
+        scope: Set<String>?, baselineTestDurations: [String: Double]?
     ) async -> PerTestCoverageMap? {
         await PerTestCoverageProfileAttempt.resolve(
             fast: { await measurePerTestCoverageFast(artifact: artifact, in: workspace, timeoutSeconds: timeoutSeconds) },
-            serial: { await measurePerTestCoverageSerial(artifact: artifact, in: workspace, timeoutSeconds: timeoutSeconds) }
+            serial: {
+                await measurePerTestCoverageSerial(
+                    artifact: artifact, in: workspace, timeoutSeconds: timeoutSeconds, scope: scope,
+                    baselineTestDurations: baselineTestDurations
+                )
+            }
         )
     }
 
@@ -693,134 +838,7 @@ extension SwiftPackageMacOSAdapter: TestSelecting {
         in workspace: URL,
         timeoutSeconds: Double
     ) async -> PerTestCoverageProfileAttempt {
-        .unavailable(reason: "no fast per-test coverage backend is implemented yet")
-    }
-
-    /// Runs every test `swift test list` reports, one at a time, with
-    /// coverage enabled, against the artifact already built for the
-    /// baseline — no separate coverage build step: `swift test
-    /// --enable-code-coverage` re-instruments as a side effect the same way
-    /// `runBaseline`'s own coverage pass already relies on (see its doc
-    /// comment above), so only the first of these per-test invocations needs
-    /// to pay for that one-shot rebuild. Every later one passes `skipBuild:
-    /// true` explicitly — sources never change between iterations of this
-    /// loop, so there is nothing for SwiftPM's own build-graph check to
-    /// find, and skipping it outright avoids paying for that check on every
-    /// one of what can be hundreds of invocations, with no change to what
-    /// coverage gets attributed to which test (confirmed: `swift test
-    /// --skip-build --enable-code-coverage` still exports a fresh, correct,
-    /// unaccumulated `codecov/*.json` per invocation). Each individual run's
-    /// codecov JSON is read right after that run finishes and merged into a
-    /// reverse index.
-    ///
-    /// A one-time cost paid once per execution, not per mutant: worth it on
-    /// a real project, where the fixed cost of re-running an entire suite
-    /// dominates every mutant's wall clock regardless of how few tests
-    /// actually exercise the mutated line.
-    ///
-    /// The retry, and what becomes of a test that still cannot be proven,
-    /// are `PerTestCoverageAttribution.attribute`'s — see its doc comment,
-    /// and `PerTestCoverageMap`'s, for the policy and why it is safe. Two
-    /// things specific to this adapter. The failure class includes a
-    /// selection SwiftPM silently ran zero of (P12-B Finding A/B/C, before
-    /// this adapter's own filter and `classify` fixes), which is why
-    /// `reliableExpectedTestCount` is passed below. And a test that
-    /// legitimately covers nothing — a genuine, successfully-read empty
-    /// `CoverageMap` — is *not* that failure class here, unlike in
-    /// `XcodeBuildAdapter`: it is fully attributed, contributing no lines.
-    /// - Parameter artifact: `runBaseline`'s own, uninstrumented artifact —
-    ///   unused here beyond satisfying the protocol; test identifiers come
-    ///   from `swift test list`, not from the artifact, and per-test
-    ///   coverage needs its own coverage-instrumented run regardless of what
-    ///   `artifact` was built with.
-    private func measurePerTestCoverageSerial(
-        artifact: BuildArtifact,
-        in workspace: URL,
-        timeoutSeconds: Double
-    ) async -> PerTestCoverageMap? {
-        let enumerated = await Self.enumerateTestIdentifiers(
-            in: resolvedWorkspace(workspace),
-            timeoutSeconds: timeoutSeconds,
-            terminationGracePeriodSeconds: configuration.timeouts.terminationGracePeriodSeconds
-        )
-        let tests = Self.scope(enumerated, toConfiguredTargets: configuration.tests.targets)
-        guard !tests.isEmpty else { return nil }
-
-        // Set only once a coverage-enabled run has completed *and* its
-        // coverage was actually read -- not merely after an attempt
-        // finished. A failed attempt (build error, infra failure, unreadable
-        // coverage) must never leave a later iteration skipping the build
-        // against an artifact that may not exist or may be stale, and that
-        // matters in practice rather than only in principle: unlike the
-        // all-or-nothing predecessor, the loop keeps going after a failure.
-        var coverageArtifactBuilt = false
-
-        // The loop, the retry policy and what becomes of a test that cannot
-        // be proven are all `PerTestCoverageAttribution.attribute`'s -- see
-        // its doc comment. What is adapter-specific, and all that is left
-        // here, is how one test is run and how its coverage is read back.
-        let granularity = configuration.execution.coverageGranularity
-        let suiteSizes = Self.suiteSizes(of: tests)
-        let attempts = 2
-        let suiteMemo = SuiteCoverageMemo()
-
-        // One test, or (`coverageGranularity: suite`) one whole suite, run in
-        // isolation with coverage; the coverage read back is what gets credited.
-        func measure(_ unit: CoverageUnit) async -> CoverageMap? {
-            guard let run = try? await runTests(
-                in: workspace,
-                timeoutSeconds: timeoutSeconds,
-                enableCoverage: true,
-                skipBuild: coverageArtifactBuilt,
-                testFilters: [unit.filter],
-                reliableExpectedTestCount: unit.expectedTestCount
-            ) else { return nil }
-            // `runTests`'s xunit report path is unique per invocation (never
-            // reused by a later iteration), and this loop -- unlike a real
-            // mutant run -- never preserves it as evidence afterward: once
-            // this iteration is done with it, it is pure disk usage a
-            // project with many discovered tests would otherwise accumulate
-            // one report pair per test, for the lifetime of this whole
-            // method's loop, inside one sandbox.
-            let skippedCount = run.resultArtifactPath.flatMap { XUnitParser.swiftTestingSkippedCount(forRequestedOutput: $0) }
-            Self.removeXUnitReports(at: run.resultArtifactPath)
-            // Tests that ran as skipped execute nothing, here and in every mutant run under the same
-            // configuration, so they cover nothing. Leaving them unattributed would put them in every
-            // mutant's selection, where they can never run and fail the shortfall check.
-            if run.status == .infrastructureFailure,
-               Self.allSelectedTestsSkipped(skippedCount: skippedCount, expectedTestCount: unit.expectedTestCount) {
-                return CoverageMap(executedLines: [:], source: "swiftpm-codecov-per-test")
-            }
-            guard run.status == .passed else { return nil }
-
-            guard let map = await readCoverage(in: workspace, projectRoot: workspace) else { return nil }
-            coverageArtifactBuilt = true
-            return map
-        }
-
-        return await PerTestCoverageAttribution.attribute(
-            tests: tests, source: "swiftpm-codecov-per-test", attempts: attempts,
-            progress: ProgressReporter(total: tests.count, label: "per-test coverage")
-        ) { test, attemptNumber in
-            let unit = Self.coverageUnit(for: test, granularity: granularity, suiteSizes: suiteSizes)
-            guard let suiteKey = unit.suiteKey else { return await measure(unit) }
-
-            // A suite is run once and its outcome shared by every test in it.
-            // A failure is only remembered after the last attempt, so the
-            // retry policy still gets its second try at the suite.
-            switch suiteMemo.outcome(for: suiteKey) {
-            case let .measured(map): return map
-            case .failed: return nil
-            case nil: break
-            }
-            let map = await measure(unit)
-            if let map {
-                suiteMemo.record(.measured(map), for: suiteKey)
-            } else if attemptNumber >= attempts {
-                suiteMemo.record(.failed, for: suiteKey)
-            }
-            return map
-        }
+        .noFastBackend
     }
 
     /// Removes the xunit report(s) one `measurePerTestCoverage` iteration's
@@ -830,64 +848,65 @@ extension SwiftPackageMacOSAdapter: TestSelecting {
     /// invocation and is never read again by anything, so a leftover file
     /// is at worst a little unclaimed disk space, not a stale report a
     /// later run could mistake for its own.
-    private static func removeXUnitReports(at resultArtifactPath: URL?, fileManager: FileManager = .default) {
+    static func removeXUnitReports(at resultArtifactPath: URL?, fileManager: FileManager = .default) {
         guard let resultArtifactPath else { return }
         for candidate in XUnitParser.candidatePaths(for: resultArtifactPath) {
             try? fileManager.removeItem(at: candidate)
         }
     }
 
-    /// Restricts `swift test list`'s package-wide enumeration to the
-    /// configured target list — the same restriction every other `swift
-    /// test` invocation in this file already applies (see `runTests`'s own
-    /// `--filter` loop). Xcode's equivalent enumeration gets this scoping
-    /// for free, because its baseline bundle was already produced by an
-    /// `-only-testing:`-filtered run; SwiftPM's `swift test list` has no
-    /// such target restriction of its own, so it is applied here instead.
-    /// An empty `configuredTargets` means "no restriction configured", and
-    /// every enumerated test is kept, matching every other unrestricted
-    /// fallback in this file.
-    static func scope(_ tests: [TestIdentifier], toConfiguredTargets configuredTargets: [String]) -> [TestIdentifier] {
-        guard !configuredTargets.isEmpty else { return tests }
-        let allowed = Set(configuredTargets)
-        return tests.filter { allowed.contains($0.target) }
-    }
-
     /// Parses `swift test list`'s stdout: one `<Target>.<Class>/<method>`
     /// per line (confirmed against a real invocation — SwiftPM writes build
     /// progress to stderr, so stdout is test identifiers alone, nothing to
-    /// filter out). Exposed for tests so a captured sample can drive parsing
-    /// without a toolchain.
-    static func parseTestIdentifiers(_ output: String) -> [TestIdentifier] {
-        output.split(separator: "\n").compactMap { rawLine -> TestIdentifier? in
+    /// filter out). A non-blank line that is not that shape makes the whole
+    /// inventory `unknown` rather than being dropped: a dropped test is
+    /// neither covered nor unattributed downstream. Exposed for tests so a
+    /// captured sample can drive parsing without a toolchain.
+    static func parseTestIdentifiers(_ output: String) -> TestInventory {
+        var recognized: [TestIdentifier] = []
+        var unrecognized: [String] = []
+        for rawLine in output.split(separator: "\n") {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !line.isEmpty, let dotIndex = line.firstIndex(of: ".") else { return nil }
-            let target = String(line[line.startIndex ..< dotIndex])
-            let qualifiedName = String(line[line.index(after: dotIndex)...])
-            guard !target.isEmpty, qualifiedName.contains("/") else { return nil }
-            return TestIdentifier(target: target, qualifiedName: qualifiedName)
+            if line.isEmpty { continue }
+            if let dotIndex = line.firstIndex(of: ".") {
+                let target = String(line[line.startIndex ..< dotIndex])
+                let qualifiedName = String(line[line.index(after: dotIndex)...])
+                // `<Class>/<method>`, or a Swift Testing function outside any suite: `<name>(...)`.
+                let isSuiteLess = qualifiedName.hasSuffix(")") && !qualifiedName.contains(" ")
+                if !target.isEmpty, qualifiedName.contains("/") || isSuiteLess {
+                    recognized.append(TestIdentifier(target: target, qualifiedName: qualifiedName))
+                    continue
+                }
+            }
+            unrecognized.append(line)
         }
+        return .make(recognized: recognized, unrecognized: unrecognized)
     }
 
-    /// Runs `swift test list --skip-build` and parses its output. `nil`/empty
-    /// results (a launch failure, a non-zero exit, an unparseable line) all
-    /// collapse to an empty list — `measurePerTestCoverage` already treats
-    /// that as "no attribution possible", the same safe fallback every other
-    /// failure path in this pass takes.
+    /// Runs `swift test list --skip-build` and parses its output. A launch
+    /// failure, a timeout, a non-zero exit or a truncated capture is
+    /// `unknown`, which `measurePerTestCoverage` treats as "no attribution
+    /// possible" — the safe whole-suite fallback every other failure path in
+    /// this pass takes.
     static func enumerateTestIdentifiers(
         in workspace: URL,
         timeoutSeconds: Double,
         terminationGracePeriodSeconds: Double
-    ) async -> [TestIdentifier] {
-        let arguments = ["swift", "test", "list", "--skip-build"]
-        guard let result = try? await ProcessSupervisor.run(
-            executable: ToolPaths.xcrun,
-            arguments: arguments,
-            workingDirectory: workspace,
-            timeoutSeconds: timeoutSeconds,
-            terminationGracePeriodSeconds: terminationGracePeriodSeconds
-        ), result.succeeded else { return [] }
-
+    ) async -> TestInventory {
+        let arguments = ToolPaths.swiftBuilding(["test", "list", "--skip-build"])
+        let result: ProcessResult
+        do {
+            result = try await ProcessSupervisor.run(
+                executable: ToolPaths.swift.executable,
+                arguments: arguments,
+                workingDirectory: workspace,
+                timeoutSeconds: timeoutSeconds,
+                terminationGracePeriodSeconds: terminationGracePeriodSeconds
+            )
+        } catch {
+            return .unknown(.enumerationFailed("\(error)"))
+        }
+        if let reason = TestInventory.gate(result) { return .unknown(reason) }
         return parseTestIdentifiers(String(decoding: result.standardOutput, as: UTF8.self))
     }
 }

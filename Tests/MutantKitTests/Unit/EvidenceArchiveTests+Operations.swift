@@ -24,7 +24,7 @@ extension EvidenceArchiveTests {
         let log = OperationalIssueLog()
         func assembler(archive: EvidenceArchiveWriter?) -> MutationEvidenceAssembler {
             MutationEvidenceAssembler(
-                plan: fixture.plan, policy: Self.policy, checkpoints: nil, artifactsRoot: nil, resultCache: nil,
+                plan: fixture.plan, policy: Self.policy, checkpoints: nil, artifactStore: nil, resultCache: nil,
                 resultCacheDigest: nil, progress: nil, operationalIssues: log, evidenceArchive: archive
             )
         }
@@ -85,6 +85,35 @@ extension EvidenceArchiveTests {
                 for: report, explicit: fixture.dir.appendingPathComponent("nope").path, root: fixture.dir, json: false
             )
         }
+    }
+
+    @Test("An explicit --evidence path that is a file, not a directory, is an operational error")
+    func explicitFileIsNotADirectory() throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        let report = makeReport(plan: fixture.plan, results: [makeResult(point: fixture.point, outcome: .survived)])
+        let file = fixture.dir.appendingPathComponent("not-a-directory")
+        try Data("x".utf8).write(to: file)
+        #expect(throws: (any Error).self) {
+            try EvidenceArchiveLocator.resolve(for: report, explicit: file.path, root: fixture.dir, json: false)
+        }
+    }
+
+    @Test("An explicit --evidence directory is loaded and gives Tier B, wherever it lives")
+    func explicitDirectoryIsLoaded() throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        let (report, _) = try archivedRun(fixture)
+        let located = try #require(
+            try EvidenceArchiveLocator.resolve(
+                for: report, explicit: fixture.writer.directory.path, root: fixture.dir.appendingPathComponent("elsewhere"),
+                json: false
+            )
+        )
+        let reverification = ReportReverifier.reverify(
+            report: report, plan: fixture.plan, evidence: located, expectedPolicy: Self.policy
+        )
+        #expect(reverification.tierBPerformed)
     }
 
     @Test("The archive a report records is auto-discovered under the project root")

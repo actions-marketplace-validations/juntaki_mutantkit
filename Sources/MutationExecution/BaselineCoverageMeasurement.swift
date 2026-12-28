@@ -41,16 +41,21 @@ public struct BaselineCoverageMeasurement: Sendable {
     let cache: CoverageProfileCache?
     let cacheKey: CoverageProfileCache.Key?
     let operationalIssues: OperationalIssueLog?
+    /// The files the run mutates (see `TestSelecting.measurePerTestCoverage`), or `nil` for a pass
+    /// over the whole package. It is part of the cache key: a scoped map answers only for its files.
+    let scope: Set<String>?
 
     public init(
         configuration: Configuration,
         cache: CoverageProfileCache?,
         cacheKey: CoverageProfileCache.Key?,
+        scope: Set<String>?,
         operationalIssues: OperationalIssueLog? = nil
     ) {
         self.configuration = configuration
         self.cache = cache
-        self.cacheKey = cacheKey
+        self.cacheKey = cacheKey?.scoped(to: scope)
+        self.scope = scope
         self.operationalIssues = operationalIssues
     }
 
@@ -63,12 +68,16 @@ public struct BaselineCoverageMeasurement: Sendable {
         against artifact: BuildArtifact,
         in sandbox: URL,
         projectRoot: URL,
-        timeoutSeconds: Double
+        timeoutSeconds: Double,
+        baselineTestDurations: [String: Double]?
     ) async -> Result {
         var perTestCoverage: PerTestCoverageMap?
         var coverage: CoverageMap?
         var profilingDurationSeconds: Double?
         var reusedFromCache = false
+        // The per-test pass writes into the adapter's own coverage output, so after it that output holds
+        // only what its last run measured, not the baseline's whole-suite profile.
+        var perTestPassRan = false
 
         if configuration.execution.selectCoveringTests {
             if let cacheKey, let cached = await cache?.load(cacheKey) {
@@ -82,10 +91,13 @@ public struct BaselineCoverageMeasurement: Sendable {
             } else if let selecting = test as? any TestSelecting {
                 Self.note("coverage cache: \(Self.missReason(hasKey: cacheKey != nil, hasCache: cache != nil))")
                 let profilingStarted = Date()
+                perTestPassRan = true
                 perTestCoverage = await selecting.measurePerTestCoverage(
-                    artifact: artifact, in: sandbox, timeoutSeconds: timeoutSeconds
+                    artifact: artifact, in: sandbox, timeoutSeconds: timeoutSeconds, scope: scope,
+                    baselineTestDurations: baselineTestDurations
                 )
-                if perTestCoverage == nil {
+                // Cancelled mid-pass: nothing was attributed, which is not a finding to warn about or cache.
+                if perTestCoverage == nil, !Task.isCancelled {
                     // The failure that cost a real project ~100 minutes,
                     // twice, in silence: the pass ran in full and attributed
                     // nothing, so nothing was narrowed and nothing was
@@ -93,9 +105,11 @@ public struct BaselineCoverageMeasurement: Sendable {
                     // mutant against the whole suite) but expensive, and
                     // impossible to notice from the outside — the cache
                     // directory is simply never created.
-                    Self.note(
-                        "warning: per-test coverage could not be attributed for any test. Every mutant will run " +
-                            "the full configured test list, and nothing was cached, so the next run measures again."
+                    let diagnosis = "no per-test coverage map was produced. Every mutant will run " +
+                        "the full configured test list, and nothing was cached, so the next run measures again."
+                    Self.note("warning: \(diagnosis)")
+                    await operationalIssues?.append(
+                        OperationalIssue(severity: .warning, kind: .perTestCoverageIncomplete, mutationID: nil, diagnosis: diagnosis)
                     )
                 }
                 // `flatMap`, not `?.`: `aggregate()` is optional in its own
@@ -107,8 +121,8 @@ public struct BaselineCoverageMeasurement: Sendable {
                 // `coverage == nil` case every caller already handles.
                 coverage = perTestCoverage.flatMap { $0.aggregate() }
                 profilingDurationSeconds = Date().timeIntervalSince(profilingStarted)
-                if let measured = perTestCoverage, let cacheKey {
-                    await cache?.store(measured, for: cacheKey)
+                if let measured = perTestCoverage, let cacheKey, !Task.isCancelled {
+                    await cache?.storeUnlessRunAborted(measured, for: cacheKey)
                 }
             }
             // After both branches, so a partial attribution served from the
@@ -119,7 +133,12 @@ public struct BaselineCoverageMeasurement: Sendable {
             }
         }
 
-        if coverage == nil, configuration.execution.measureCoverage, let measuring = test as? any CoverageMeasuring {
+        // Not after a per-test pass that ran in this call, for an adapter whose `readCoverage` reads what that
+        // pass writes: what it would read is then the last unit's output, so nearly every line looks unreached and `.noCoverage` would be scored in
+        // milliseconds from data that never held "no test reaches this line". A cache hit ran no pass, and
+        // the baseline's own whole-suite profile is still what is there.
+        if coverage == nil, configuration.execution.measureCoverage, let measuring = test as? any CoverageMeasuring,
+           !perTestPassRan || measuring.readCoverageSurvivesPerTestPass {
             let profilingStarted = Date()
             coverage = await measuring.readCoverage(in: sandbox, projectRoot: projectRoot)
             profilingDurationSeconds = (profilingDurationSeconds ?? 0) + Date().timeIntervalSince(profilingStarted)
@@ -155,6 +174,6 @@ public struct BaselineCoverageMeasurement: Sendable {
     /// the run's own reportable output, which `--report json` consumers
     /// parse. Same split every other diagnostic in this tool already makes.
     private static func note(_ message: String) {
-        FileHandle.standardError.write(Data("\(message)\n".utf8))
+        StderrDiagnostics.note(message)
     }
 }

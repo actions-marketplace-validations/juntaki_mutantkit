@@ -44,7 +44,8 @@ struct GateCommandBaselineOperatorDiagnosticTests {
         try report.encoded().write(to: reportPath, options: .atomic)
 
         let (exitCode, output) = try Acceptance.run(
-            ["gate", "--report", reportPath.path, "--baseline", baselinePath.path, "--project-root", dir.path],
+            ["gate", "--report", reportPath.path, "--baseline", baselinePath.path, "--maximum-survivors", "5",
+             "--project-root", dir.path],
             in: dir
         )
 
@@ -69,7 +70,8 @@ struct GateCommandBaselineOperatorDiagnosticTests {
         try report.encoded().write(to: reportPath, options: .atomic)
 
         let (exitCode, output) = try Acceptance.run(
-            ["gate", "--report", reportPath.path, "--baseline", baselinePath.path, "--project-root", dir.path],
+            ["gate", "--report", reportPath.path, "--baseline", baselinePath.path, "--maximum-survivors", "5",
+             "--project-root", dir.path],
             in: dir
         )
 
@@ -78,7 +80,7 @@ struct GateCommandBaselineOperatorDiagnosticTests {
     }
 
     private func makeScratchDirectory() throws -> URL {
-        let url = FileManager.default.temporaryDirectory
+        let url = TestTemp.root
             .appendingPathComponent("GateCommandBaselineOperatorDiagnosticTests-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         return url

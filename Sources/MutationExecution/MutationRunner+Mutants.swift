@@ -115,7 +115,7 @@ extension MutationRunner {
                     artifact: prepared.artifact,
                     in: sandbox.workspaceRoot,
                     timeoutSeconds: baseline.timeouts.mutantLimitSeconds(selectedTests: prepared.selectedTests),
-                    selectedTests: prepared.selectedTests
+                    selectedTests: prepared.selectedTests, narrowedLimitGuard: baseline
                 )
             } catch {
                 return await evidenceAssembler.infrastructureFailureResult(
@@ -188,7 +188,7 @@ extension MutationRunner {
         // has none. `nil` — unknown attribution, or none configured — always
         // falls back to the full configured test list inside the adapter.
         let selectedTests = baseline.perTestCoverage
-            .flatMap { $0.testsCovering(file: point.file, line: point.line) }
+            .flatMap { $0.selection(for: point, originalSource: try? Data(contentsOf: projectRoot.appendingPathComponent(point.file))) }
             .flatMap { $0.isEmpty ? nil : $0 }
 
         let artifact: BuildArtifact
@@ -202,8 +202,8 @@ extension MutationRunner {
         }
 
         let activation = MutationEvidenceAssembler.activationEvidence(
-            mutantHash: artifact.productHash,
-            baselineHash: baseline.productHash
+            mutantHash: artifact.productHash, mutantInventory: artifact.productInventory,
+            baselineHash: baseline.productHash, baselineInventory: baseline.productInventory
         )
 
         // Short-circuit: in isolated mode the mutation is compiled directly
@@ -401,7 +401,7 @@ extension MutationRunner {
         same shape of contradiction issue #3 exposed in MachOCodeHash, and is worth investigating as a possible \
         false "identical to baseline" claim rather than assumed harmless.
         """
-        FileHandle.standardError.write(Data("warning: \(diagnosis)\n".utf8))
+        StderrDiagnostics.warning("\(diagnosis)")
         await operationalIssues.append(
             OperationalIssue(severity: .warning, kind: .noOpCanaryUnexpectedOutcome, mutationID: point.id, diagnosis: diagnosis)
         )
@@ -430,8 +430,8 @@ extension MutationRunner {
     ///     went through (see `WaveSurvivor.attempts`) — empty outside
     ///     wave-based early kill.
     ///   - appendCurrentAttempt: whether `run` itself is a NEW attempt to
-    ///     record (true for a real invocation: a wave's own test, or a
-    ///     standalone ground-truth verification) as opposed to a synthetic
+    ///     record (the default: every real invocation — a wave's own test, a batch, an
+    ///     isolated or standalone verification — so a report can name the tests that ran) as opposed to a synthetic
     ///     repackaging of a survivor's already-recorded last wave (the
     ///     `exhausted` case in `testOneWave`, where `run` merely restates
     ///     `priorTestAttempts`'s own last entry and appending it again would
@@ -446,9 +446,17 @@ extension MutationRunner {
         attribution: TestExecutionRecord.Attribution,
         testDurationSeconds: Double? = nil,
         priorTestAttempts: [TestAttemptEvidence] = [],
-        appendCurrentAttempt: Bool = false,
-        currentAttemptWaveIndex: Int? = nil
+        appendCurrentAttempt: Bool = true,
+        currentAttemptWaveIndex: Int? = nil,
+        witness explicitWitness: TestIdentifier? = nil,
+        alreadyPreserved: ResultArtifactStore.Published? = nil
     ) async -> MutationResult {
+        // The witness is the one selected test whose run is `run`. Everything below (verifier,
+        // confirmation reruns, attempt evidence) is about that test alone, never the wider
+        // selection, and only a verified detection by it is learned from. A name the selection
+        // does not contain is no witness.
+        let witness = explicitWitness ?? witnessTest(of: run, in: prepared)
+        let prepared = witness.map(prepared.narrowed(to:)) ?? prepared
         var confirmations: [ConfirmationObservation] = []
         var crashConfirmation: CrashConfirmation?
         var timeoutConfirmation: TimeoutConfirmation?
@@ -495,7 +503,7 @@ extension MutationRunner {
         if configuration.execution.confirmCrashKills || run.crashProvenance != nil, run.status == .crashed, activationProven {
             let confirmationStarted = Date()
             let (observation, crashEvidence) = await confirmationCoordinator.confirmCrashKill(
-                prepared.point, baseline: baseline, selectedTests: prepared.selectedTests, originalDiagnosis: run.diagnosis
+                prepared.point, baseline: baseline, selectedTests: prepared.selectedTests, original: run
             )
             confirmations.append(observation)
             crashConfirmation = crashEvidence
@@ -511,11 +519,11 @@ extension MutationRunner {
         // may never have produced a comparable hash under a hung test), and
         // the whole point of the confirming rebuild is to establish that
         // proof, not require it up front.
-        if configuration.execution.confirmTimedOutMutants, run.status == .timedOut {
+        if configuration.execution.confirmTimedOutMutants, run.status == .timedOut, run.timeoutOrigin?.isObservedTimeout == true {
             let confirmationStarted = Date()
             let confirmed = await confirmationCoordinator.confirmTimeout(
                 prepared.point, baseline: baseline, selectedTests: prepared.selectedTests,
-                wasBatchAttributed: run.isBatchAttributedTimeout
+                wasBatchAttributed: run.timeoutOrigin == .sharedBatch
             )
             confirmations.append(contentsOf: confirmed.observations)
             timeoutConfirmation = confirmed.timeoutConfirmation
@@ -535,20 +543,27 @@ extension MutationRunner {
             try? await workspaces.destroyProductsClone(at: confirmationSandbox)
         }
 
-        let resultArtifact = evidenceAssembler.preserve(run.resultArtifactPath, for: prepared.point, in: prepared.sandbox)
-        var testAttempts = priorTestAttempts
-        if appendCurrentAttempt {
+        // `alreadyPreserved`: `run` restates an earlier attempt whose bundle was published when that
+        // attempt ended; its own path may be in a sandbox that no longer exists.
+        let resultArtifact = await evidenceAssembler.preserve(
+            run.resultArtifactPath, for: prepared.point, in: prepared.sandbox, reusing: alreadyPreserved
+        )
+        // Tests a scheduling wrapper ran before `run` are real attempts too: which tests ran, in what
+        // order, and which one detected.
+        var testAttempts = priorTestAttempts + (run.precedingAttempts ?? [])
+        // Not a new attempt: an infrastructure failure never ran a test, and a scheduling wrapper's summary
+        // restates the per-test attempts it already put in `precedingAttempts`.
+        if (appendCurrentAttempt && run.status != .infrastructureFailure && run.precedingAttempts == nil) || run.witnessTest != nil {
             testAttempts.append(TestAttemptEvidence(
-                selectedTests: prepared.selectedTests?.map(\.onlyTestingArgument),
+                selectedTests: prepared.selectedTests?.map(\.onlyTestingArgument).sorted(),
                 status: run.status.rawValue,
-                summary: run.summary,
-                command: run.command,
-                resultArtifact: resultArtifact,
+                summary: run.summary, command: run.command,
+                resultArtifact: resultArtifact?.reference, resultArtifactDigest: resultArtifact?.digest,
                 waveIndex: currentAttemptWaveIndex
             ))
         }
 
-        return await evidenceAssembler.finalize(
+        let result = await evidenceAssembler.finalize(
             point: prepared.point,
             sourceApplication: .applied(evidenceAssembler.evidence(
                 prepared.applied,
@@ -574,5 +589,24 @@ extension MutationRunner {
             testDurationSeconds: testDurationSeconds,
             confirmationDurationSeconds: confirmationDurationSeconds
         )
+        await creditVerifiedDetection(result, by: witness)
+        return result
+    }
+
+    /// The selected test `run` names as its witness; a name the selection does not contain is no witness.
+    private func witnessTest(of run: TestRunResult, in prepared: PreparedMutant) -> TestIdentifier? {
+        run.witnessTest.flatMap { name in prepared.selectedTests?.first { $0.onlyTestingArgument == name } }
+    }
+
+    /// Priority history learns once, from the final verified outcome: not from a raw failure, a timeout
+    /// or crash the verifier did not promote, or a confirmation rerun.
+    private func creditVerifiedDetection(_ result: MutationResult, by witness: TestIdentifier?) async {
+        guard let witness, result.outcome.isKilled else { return }
+        await priorityStore?.recordDetection(by: witness)
+        await drainPriorityStoreIssues()
+    }
+
+    func drainPriorityStoreIssues() async {
+        await priorityStore?.drainIssues(into: operationalIssues)
     }
 }

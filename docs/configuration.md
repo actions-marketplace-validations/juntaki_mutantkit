@@ -27,14 +27,26 @@ sources:
   exclude: ["**/Generated/**", "**/*Mock.swift"]
 
 tests:
+  # Xcode projects may also list `Target/Class` or `Target/Class/method` (as for
+  # `-only-testing:`). For Swift Testing, name the suite types (`Outer/Inner` when
+  # nested), not `@Suite` display names. An entry matching no test skips per-test coverage with a warning.
   targets: [AppTests]
-  # Swift packages only. Off by default: SwiftPM writes the XCTest half of its
-  # structured report only when tests run in parallel, so leaving this off costs
-  # per-test counts (`inspect` cannot name which test caught a mutant). Outcomes
-  # stay correct either way. Turning it on is a real trade: a suite that is not
-  # parallel-safe flakes, and a flaky failure during a mutant's run is recorded
-  # as that mutant being killed — silently inflating the score. Only enable it if
-  # `swift test --parallel` already passes reliably.
+  # Swift packages only. Off by default. SwiftPM writes the XCTest half of its
+  # structured report only in parallel mode, so every ordinary test run (the
+  # baseline, each mutant, retests and controls) asks for parallel mode with a
+  # single XCTest worker (`--parallel --num-workers 1`): XCTests still run one
+  # at a time, and the report names each XCTest that failed. In that mode each
+  # XCTest runs in its own process, so a test that only passes after another
+  # test left state behind fails, in the baseline as well. Coverage
+  # measurement runs get neither flag.
+  # An exit 1 that leaves no report naming any test (the test process ended
+  # before either framework wrote its report) is an infrastructure failure,
+  # not a kill.
+  # Turning this on runs XCTests concurrently (SwiftPM's default worker count).
+  # That is a real trade: a suite that is not parallel-safe flakes, and a flaky
+  # failure during a mutant's run is recorded as that mutant being killed —
+  # silently inflating the score. Only enable it if `swift test --parallel`
+  # already passes reliably.
   parallel: false
 
 operators:
@@ -42,12 +54,21 @@ operators:
 
 execution:
   strategy: isolated
-  # `auto` (half the core count) for a host-only SwiftPM package. For an
+  # `auto` (half the core count; one per eight cores for `strategy: schemata`, whose chunk
+  # builds stop scaling with `-j` early: measured on 16 cores, 2 workers were 22% faster
+  # than 1, 14% faster than 4, 35% faster than 8) for a host-only SwiftPM package. For an
   # Xcode project/workspace or an Apple-platform SwiftPM package — anything
   # that leases a real Simulator — `init` writes `2` explicitly instead: see
   # "Recommended production profile" in docs/execution.md for why.
   workers: auto
   budget:
+    # Applied by `plan`. `run` also applies it to a plan holding more mutants
+    # that no budget has cut yet; `run --max-mutants` applies to any plan. From
+    # a plan no budget has cut, `run` picks what `plan` would pick; from a
+    # budgeted one it picks among that plan's mutants. The rest are recorded as
+    # `budgetExceeded` skips, the score is partial and the plan that ran is
+    # saved as `.mutantkit/plan-<workUnitID>.json`. A shard narrowed this way
+    # cannot be merged: set the limit on `plan` instead.
     maxMutants: 50
   # Off by default. When on, a mutant that looks killed is re-run once before
   # the verdict is trusted; if the second run does not fail the same way, it is
@@ -60,11 +81,7 @@ execution:
   # and the kill is not counted. That control run is shared by kills with the
   # same test selection, so it adds one run per distinct selection, not one per
   # kill.
-  # The default stays false. Two measured limits of turning it on:
-  # with `tests.parallel: false` (the default) SwiftPM writes no per-test
-  # breakdown, so the first run cannot name which tests failed and every
-  # retest-confirmed kill ends up `flaky` ("which test caught it could not be
-  # compared between the two runs"); enable `tests.parallel` with it. And the
+  # The default stays false. A measured limit of turning it on: the
   # unmutated control runs in a clone of the built products, so a test that
   # reaches a built binary through a path relative to the original products
   # directory fails in the clone; if it is among the tests that caught the
@@ -105,6 +122,33 @@ execution:
   # stderr and in `report.json`'s `operationalIssues`, and no mutant is
   # classified `noCoverage` from that map.
   selectCoveringTests: true
+  # Swift packages (macOS) only. How many runs of the one-time per-test
+  # measurement above may be in flight at once (1 to 256). Unset, it is half the
+  # host's active processors, at least 1 and at most 8. Set or unset, the count is
+  # lowered when the open-file limit cannot carry it (about 44 descriptors per
+  # run, after 80 for mutantkit itself; the run says so on stderr). Each extra
+  # run works on its own clone of the build products, so runs never share
+  # coverage output, and the attribution has the same shape as the serial
+  # one. Measured on the mutantkit package (3245 tests, 4 workers): 14m53s
+  # became 4m38s. The trade is load: a test that depends on timing can fail
+  # under it, and a test that still cannot be proven after its retry is
+  # included in every mutant's selection, so a higher number can make the
+  # later mutant runs slower, never wrong.
+  # coverageWorkers: 4
+  #
+  # Job budget: mutantkit gives every `swift build`, `swift test` and
+  # `xcodebuild build-for-testing` it launches an explicit job count (`-j` /
+  # `-jobs`) instead of letting each take every core. The total is the host's
+  # core count, divided by `workers` for the builds of mutants (at least 1
+  # each). So `workers: 4` on 8 cores gives each build `-j 2`. A phase that runs fewer
+  # builds at once than there are workers (the baseline, a hybrid run's isolated fallbacks,
+  # fewer chunks than workers) divides the cores by that number instead. The one
+  # instrumented coverage build is the only compile of its phase (the
+  # `coverageWorkers` slots just clone and run it), so it gets every core.
+  # There is no separate setting: lower `workers` to use fewer cores.
+  # Test processes are unaffected (`-j` only sizes builds). The budget
+  # in effect is recorded as `jobBudget` in `run-manifest-<id>.json`. It never
+  # changes a verdict.
   # Reuses one persistent, incrementally-recompiled sandbox per worker across
   # its mutants instead of a fresh build for each — real Swift incremental
   # compilation savings on a project with more than a handful of mutants.
@@ -164,19 +208,27 @@ reports: [console, xcode, stryker-json, html]
 # records only ever carry environment variables the tool itself set (today
 # none), already redacted; the archive stores them as recorded.
 # The archive can be large and never changes a verdict or a score. Results
-# resumed from a checkpoint, served from the cache, or embedded by the
-# schemata strategy have no observations in this run and stay "not verifiable".
+# resumed from a checkpoint or served from the cache have no observations in
+# this run and stay "not verifiable".
 # Archives accumulate: each run with `archive: true` adds a new directory
 # under `.mutantkit/evidence/` and nothing removes it by default (there is no
 # `clean` command; delete directories by hand if you prefer). `keep: N`
 # prunes after a run writes its own archive, leaving the newest N (the run's
-# own included); unset keeps every archive. Pruning removes only directories
-# that look like archives, and a report whose archive was pruned goes back to
-# Tier A. If archive writes fail, the run reports one operational issue with a
-# count and warns on stderr once.
+# own included); unset keeps every archive. Pruning counts and removes only
+# sealed archives (those with a readable manifest), ordered by the seal time the
+# manifest records. An archive whose run died unsealed is removed once the OS
+# proves it is abandoned. An archive still being written is always kept. A
+# legacy archive (written before run state was recorded, so of unknown age and
+# liveness) is kept and named in an operational issue of the run's report, so
+# more than N directories can remain; `pruneLegacy: true` (needs `keep`)
+# removes them instead. Set it only when no other run is writing to that
+# evidence directory. A report whose archive was pruned goes back to Tier A.
+# If archive writes fail, the run reports one operational issue with a count
+# and warns on stderr once; retention failures are reported the same way.
 # evidence:
 #   archive: true
 #   keep: 10
+#   pruneLegacy: false
 ```
 
 `overheadAllowance` is additive for a reason. The baseline measures a suite
@@ -199,6 +251,13 @@ cannot be interpreted.** `MUTANTKIT_WORKERS=abc` or an unrecognized
 falling back to the config file's or the built-in default — the same
 "fail loud, not quiet" contract a malformed `mutantkit.yml` itself
 already gets.
+
+**An explicit `null` on a list or scalar key is an error.** `exclude:` with
+every entry commented out, `parallel: ~` or `reports:` left empty is YAML
+`null`, and the loader rejects it instead of quietly using the default: omit
+the key to get the default. Only keys documented as optional (such as
+`project.scheme` or `execution.budget.maxMutants`) accept `null`, meaning "unset";
+a whole section left empty (`execution:`) still means its defaults.
 
 ## Configuration versioning
 
@@ -228,15 +287,13 @@ writes is stamped with `version: 1` explicitly, and its report says so —
 distinguishing a tool-authored file with a known, deliberate version from a
 hand-written one that reaches the same default implicitly.
 
-**An unrecognized *key*, at any level, is a different case from an
-unrecognized *version* — and is currently ignored, not rejected.** A typo
-(`workerz` instead of `workers`, say) or a leftover key from a hand-edited
-file decodes silently: the real field falls back to its default, with no
-error and no warning from `mutantkit` itself. The JSON Schema this project
-publishes (`mutantkit config --schema`) does mark every object
-`additionalProperties: false`, so an editor that honors the generated
-`# yaml-language-server: $schema=...` hint will flag the same typo — but
-that is editor-side linting, not enforcement by the CLI. Renaming or
+**An unrecognized *key*, at any level, is rejected.** A typo (`workerz`
+instead of `workers`, say) or a leftover key from a hand-edited file fails
+the load with an error naming the key and the section it appeared in, and
+listing the keys that section allows. A key written twice in one mapping is
+rejected as well. The allowed keys are exactly those in the JSON Schema this
+project publishes (`mutantkit config --schema`); the user-chosen keys of
+`execution.budget.weight` are the one open map. Renaming or
 removing a key *within* `version: 1` (the only precedent so far:
 `execution.budget`'s old `sampling`/`stratifyWithinOperatorBy` keys) is
 handled case by case with an explicit, named error pointing at the

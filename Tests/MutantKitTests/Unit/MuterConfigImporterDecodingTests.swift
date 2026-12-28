@@ -159,7 +159,7 @@ struct MuterConfigImporterDecodingTests {
 
     @Test("locateConfiguration prefers the YAML config over the legacy JSON one when both exist")
     func locateConfigurationPrefersYAMLOverJSON() throws {
-        let directory = FileManager.default.temporaryDirectory
+        let directory = TestTemp.root
             .appendingPathComponent("mutantkit-locate-config-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -174,7 +174,7 @@ struct MuterConfigImporterDecodingTests {
 
     @Test("locateConfiguration falls back to the legacy JSON config when no YAML config exists")
     func locateConfigurationFallsBackToJSON() throws {
-        let directory = FileManager.default.temporaryDirectory
+        let directory = TestTemp.root
             .appendingPathComponent("mutantkit-locate-config-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -187,7 +187,7 @@ struct MuterConfigImporterDecodingTests {
 
     @Test("locateConfiguration returns nil when no configuration exists in the directory")
     func locateConfigurationReturnsNilWhenAbsent() throws {
-        let directory = FileManager.default.temporaryDirectory
+        let directory = TestTemp.root
             .appendingPathComponent("mutantkit-locate-config-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -197,7 +197,7 @@ struct MuterConfigImporterDecodingTests {
 
     @Test("importConfiguration(from: URL) reads the file and imports it")
     func importConfigurationFromURLReadsRealFile() throws {
-        let directory = FileManager.default.temporaryDirectory
+        let directory = TestTemp.root
             .appendingPathComponent("mutantkit-import-from-url-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -219,11 +219,49 @@ struct MuterConfigImporterDecodingTests {
 
     @Test("importConfiguration(from: URL) throws unreadableFile for a file that does not exist")
     func importConfigurationFromMissingURLThrowsUnreadable() throws {
-        let missing = FileManager.default.temporaryDirectory
+        let missing = TestTemp.root
             .appendingPathComponent("mutantkit-does-not-exist-\(UUID().uuidString).yml")
 
         #expect(throws: MuterImportError.self) {
             _ = try MuterConfigImporter().importConfiguration(from: missing)
         }
+    }
+
+    // MARK: - Unrecognised keys
+
+    @Test("Unrecognised top-level keys are reported as dropped, each by name")
+    func unrecognisedKeysAreReportedDropped() throws {
+        let result = try imported("""
+        executable: /usr/bin/swift
+        arguments: [test]
+        mutationOperatorsList: [RelationalOperatorReplacement]
+        totallyUnknownSetting: 7
+        """)
+
+        for key in ["mutationOperatorsList", "totallyUnknownSetting"] {
+            #expect(try entry(result, field: key).disposition == .dropped)
+        }
+    }
+
+    @Test("A config with only known keys reports nothing unrecognised")
+    func knownKeysOnlyReportsNoDroppedKeys() throws {
+        let result = try imported("""
+        executable: /usr/bin/swift
+        arguments: [test]
+        exclude: [Pods]
+        excludeCalls: [print]
+        coverageThreshold: 0
+        mutationTestTimeout: 90
+        """)
+        #expect(!result.report.entries.contains { $0.disposition == .dropped })
+    }
+
+    @Test("Unrecognised keys in a legacy JSON config are reported too")
+    func unrecognisedKeysInJSON() throws {
+        let result = try imported(
+            #"{"executable":"/usr/bin/swift","arguments":["test"],"mystery":1}"#,
+            sourceName: "muter.conf.json"
+        )
+        #expect(try entry(result, field: "mystery").disposition == .dropped)
     }
 }

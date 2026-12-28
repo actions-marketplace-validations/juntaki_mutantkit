@@ -21,7 +21,7 @@ struct XcodeTestIdentifierEnumerationTests {
 
     @Test("Every test case is found, qualified by class, onlyTestingArgument restores the trailing ()")
     func findsEveryTestCase() {
-        let found = XcodeBuildAdapter.parseTestIdentifiers(Self.capturedDocument)
+        let found = XcodeBuildAdapter.parseTestIdentifiers(Self.capturedDocument).tests ?? []
 
         // Phase C13: `onlyTestingArgument` always appends `()` (required
         // for `xcodebuild` to match a Swift Testing `@Test` function via
@@ -40,20 +40,41 @@ struct XcodeTestIdentifierEnumerationTests {
 
     @Test("Every identifier is attributed to the Unit test bundle ancestor's name, not the test plan's")
     func attributesToTheTestBundleNotThePlan() {
-        let found = XcodeBuildAdapter.parseTestIdentifiers(Self.capturedDocument)
+        let found = XcodeBuildAdapter.parseTestIdentifiers(Self.capturedDocument).tests ?? []
 
         #expect(found.allSatisfy { $0.target == "CovProbeTests" })
         #expect(found.allSatisfy { $0.target != "CovProbe-Package" })
     }
 
-    @Test("Malformed JSON yields no identifiers rather than throwing")
-    func malformedJSONYieldsEmpty() {
-        #expect(XcodeBuildAdapter.parseTestIdentifiers(Data("not json".utf8)).isEmpty)
+    @Test("Malformed JSON is an unknown inventory rather than a throw or an empty list")
+    func malformedJSONIsUnknown() {
+        #expect(XcodeBuildAdapter.parseTestIdentifiers(Data("not json".utf8)) == .unknown(.malformedDocument))
     }
 
-    @Test("A document with no testNodes yields no identifiers")
-    func noTestNodesYieldsEmpty() {
-        #expect(XcodeBuildAdapter.parseTestIdentifiers(Data("{}".utf8)).isEmpty)
+    @Test("A document with no testNodes is an unknown inventory")
+    func noTestNodesIsUnknown() {
+        #expect(XcodeBuildAdapter.parseTestIdentifiers(Data("{}".utf8)) == .unknown(.malformedDocument))
+    }
+
+    @Test("A Test Case node that cannot be named makes the inventory unknown among valid nodes")
+    func malformedNodeAmongValidIsUnknown() {
+        let document = Data("""
+        {"testNodes":[{"nodeType":"Unit test bundle","name":"AppTests","children":[
+          {"nodeType":"Test Case","name":"testOk()","nodeIdentifier":"AddTests/testOk()"},
+          {"nodeType":"Test Case","name":"testNoIdentifier()"}]}]}
+        """.utf8)
+
+        #expect(XcodeBuildAdapter.parseTestIdentifiers(document)
+            == .unknown(.unrecognizedEntries(count: 1, sample: "testNoIdentifier()")))
+    }
+
+    @Test("A Test Case outside any test bundle makes the inventory unknown")
+    func testCaseWithoutBundleIsUnknown() {
+        let document = Data("""
+        {"testNodes":[{"nodeType":"Test Case","name":"orphan()","nodeIdentifier":"A/orphan()"}]}
+        """.utf8)
+
+        #expect(XcodeBuildAdapter.parseTestIdentifiers(document).tests == nil)
     }
 
     /// Captured verbatim from `xcrun xcresulttool get test-results tests
@@ -68,7 +89,7 @@ struct XcodeTestIdentifierEnumerationTests {
 
     @Test("A UI test bundle's own test cases are found and attributed to it, not silently dropped")
     func findsUITestBundleCases() {
-        let found = XcodeBuildAdapter.parseTestIdentifiers(Self.capturedUIBundleDocument)
+        let found = XcodeBuildAdapter.parseTestIdentifiers(Self.capturedUIBundleDocument).tests ?? []
 
         // Before the `isTestBundleNode` fix, `currentTarget` stayed `nil`
         // for every node under a `"UI test bundle"` ancestor (only
@@ -82,5 +103,41 @@ struct XcodeTestIdentifierEnumerationTests {
             "AccessibilityUITests/testTappingFarFromTextStillTriggersAction"
         ])
         #expect(found.allSatisfy { $0.target == "AccessibilityUITests" })
+    }
+
+    /// `testNodes` captured from an `xcodebuild test` run (Xcode 27.2, macOS) of a Swift Testing
+    /// bundle; only the duration fields are removed.
+    private static let capturedSwiftTestingDocument = Data("""
+    {"testNodes":[{"children":[{"children":[{"name":"free()","nodeIdentifier":"free()","nodeIdentifierURL":"test://com.apple.xcode/Probe/ProbeTests/free()","nodeType":"Test Case","result":"Passed"},{"children":[{"children":[{"name":"nested()","nodeIdentifier":"NamedSuite/Inner/nested()","nodeIdentifierURL":"test://com.apple.xcode/Probe/ProbeTests/NamedSuite/Inner/nested()","nodeType":"Test Case","result":"Passed"}],"name":"Inner","nodeIdentifierURL":"test://com.apple.xcode/Probe/ProbeTests/NamedSuite/Inner","nodeType":"Test Suite","result":"Passed"},{"name":"shown","nodeIdentifier":"NamedSuite/inSuite()","nodeIdentifierURL":"test://com.apple.xcode/Probe/ProbeTests/NamedSuite/inSuite()","nodeType":"Test Case","result":"Passed"},{"children":[{"name":"1","nodeIdentifierURL":"test://com.apple.xcode/Probe/ProbeTests/NamedSuite/parameterized(value:)?args=6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b","nodeType":"Arguments","result":"Passed"},{"name":"2","nodeIdentifierURL":"test://com.apple.xcode/Probe/ProbeTests/NamedSuite/parameterized(value:)?args=d4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35","nodeType":"Arguments","result":"Passed"}],"name":"parameterized(value:)","nodeIdentifier":"NamedSuite/parameterized(value:)","nodeIdentifierURL":"test://com.apple.xcode/Probe/ProbeTests/NamedSuite/parameterized(value:)","nodeType":"Test Case","result":"Passed"}],"name":"Display name","nodeIdentifierURL":"test://com.apple.xcode/Probe/ProbeTests/NamedSuite","nodeType":"Test Suite","result":"Passed"},{"children":[{"children":[{"name":"extended()","nodeIdentifier":"Space/InExtension/extended()","nodeIdentifierURL":"test://com.apple.xcode/Probe/ProbeTests/Space/InExtension/extended()","nodeType":"Test Case","result":"Passed"}],"name":"InExtension","nodeIdentifierURL":"test://com.apple.xcode/Probe/ProbeTests/Space/InExtension","nodeType":"Test Suite","result":"Passed"}],"name":"Space","nodeIdentifierURL":"test://com.apple.xcode/Probe/ProbeTests/Space","nodeType":"Test Suite","result":"Passed"},{"children":[{"name":"plain()","nodeIdentifier":"Plain/plain()","nodeIdentifierURL":"test://com.apple.xcode/Probe/ProbeTests/Plain/plain()","nodeType":"Test Case","result":"Passed"}],"name":"Plain","nodeIdentifierURL":"test://com.apple.xcode/Probe/ProbeTests/Plain","nodeType":"Test Suite","result":"Passed"}],"name":"ProbeTests","nodeIdentifierURL":"test://com.apple.xcode/Probe/ProbeTests","nodeType":"Unit test bundle","result":"Passed"}],"name":"Probe-Package","nodeType":"Test Plan","result":"Passed"}]}
+    """.utf8)
+
+    @Test("A Swift Testing identifier carries its suite types, never the display name or the target")
+    func swiftTestingIdentifiersCarrySuiteTypes() {
+        let found = XcodeBuildAdapter.parseTestIdentifiers(Self.capturedSwiftTestingDocument).tests ?? []
+
+        #expect(Set(found.map(\.onlyTestingArgument)) == [
+            "ProbeTests/free()",
+            "ProbeTests/NamedSuite/inSuite()",
+            "ProbeTests/NamedSuite/Inner/nested()",
+            "ProbeTests/NamedSuite/parameterized(value:)",
+            "ProbeTests/Plain/plain()",
+            "ProbeTests/Space/InExtension/extended()"
+        ])
+    }
+
+    @Test("A Swift Testing suite selector keeps exactly that suite, nested suites included")
+    func swiftTestingSuiteSelectorsScope() {
+        let inventory = XcodeBuildAdapter.parseTestIdentifiers(Self.capturedSwiftTestingDocument)
+        func selected(_ selector: String) -> Set<String>? {
+            inventory.reconciled(withOnlyTestingSelectors: [selector]).tests.map { Set($0.map(\.qualifiedName)) }
+        }
+
+        #expect(selected("ProbeTests/NamedSuite") == [
+            "NamedSuite/inSuite", "NamedSuite/Inner/nested", "NamedSuite/parameterized(value:)"
+        ])
+        #expect(selected("ProbeTests/NamedSuite/Inner") == ["NamedSuite/Inner/nested"])
+        #expect(selected("ProbeTests/Space/InExtension") == ["Space/InExtension/extended"])
+        // A display name is not a selector: unknown, so the full suite runs.
+        #expect(selected("ProbeTests/Display name") == nil)
     }
 }

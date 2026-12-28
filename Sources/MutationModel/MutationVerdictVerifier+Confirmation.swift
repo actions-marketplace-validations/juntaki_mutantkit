@@ -15,7 +15,8 @@ extension MutationVerdictVerifier {
     /// present in the list. Folding them unconditionally in order (the
     /// previous behavior) let it do exactly that.
     static func confirm(
-        _ original: Classification, confirmation: ConfirmationObservation, primaryApplicationEvidence: MutationApplicationEvidence?
+        _ original: Classification, confirmation: ConfirmationObservation, primaryApplicationEvidence: MutationApplicationEvidence?,
+        earlierRunIDs: Set<RunID>
     ) -> Classification {
         let expected: MutationOutcome
         switch confirmation.kind {
@@ -36,22 +37,18 @@ extension MutationVerdictVerifier {
             )
         }
 
-        if case let .schemata(confirmingObservation)? = confirmation.applicationEvidence {
-            let problem = schemataConfirmationChainProblem(
-                confirmingObservation, primaryApplicationEvidence: primaryApplicationEvidence
+        let problem = confirmationProofProblem(
+            confirmation, primaryApplicationEvidence: primaryApplicationEvidence, earlierRunIDs: earlierRunIDs
+        )
+        if let problem {
+            return Classification(
+                outcome: .infrastructureFailure,
+                diagnosis: "\(original.diagnosis) A confirmation was recorded, but \(problem)",
+                decidingRun: confirmation.run,
+                killConfirmation: confirmation.kind == .kill
+                    ? killConfirmationRecord(.chainUnproven, original: original, confirmingRun: confirmation.run)
+                    : nil
             )
-            if let problem {
-                return Classification(
-                    outcome: .infrastructureFailure,
-                    diagnosis: "\(original.diagnosis) A confirmation was recorded, but \(problem)",
-                    decidingRun: confirmation.run,
-                    killConfirmation: confirmation.kind == .kill
-                        ? killConfirmationRecord(
-                            .chainUnproven, original: original, confirmingRun: confirmation.run
-                        )
-                        : nil
-                )
-            }
         }
 
         switch confirmation.kind {
@@ -61,22 +58,37 @@ extension MutationVerdictVerifier {
         }
     }
 
-    /// Every way a schemata confirmation's own chain fails to independently
-    /// prove itself — checked before any kind-specific confirm rule ever
-    /// sees it, so a confirmation is never credited on the strength of the
-    /// run it is confirming (the re-enabled schemata scoring): it must carry its own
-    /// unique STARTUP -> HIT chain, under a `RunID` that is genuinely
-    /// different from the primary observation's, never a replay.
-    private static func schemataConfirmationChainProblem(
-        _ confirmingObservation: SchemataExecutionObservation, primaryApplicationEvidence: MutationApplicationEvidence?
+    /// Why `confirmation`'s proof cannot stand for the mutation it confirms, checked before any kind-specific
+    /// rule sees it. Confirming a schemata run takes a schemata proof of the same mutation, compilation unit,
+    /// embedding and token, from an invocation no earlier run used, with its own verified STARTUP -> HIT chain.
+    /// The build receipt may differ: a sandbox rebuild between the two runs changes the images. Only a
+    /// confirmation that never executed may carry no proof, and no confirm rule credits such a run.
+    private static func confirmationProofProblem(
+        _ confirmation: ConfirmationObservation, primaryApplicationEvidence: MutationApplicationEvidence?,
+        earlierRunIDs: Set<RunID>
     ) -> String? {
-        if case let .schemata(primary)? = primaryApplicationEvidence, primary.expectation.runID == confirmingObservation.expectation.runID {
-            return """
-            the confirmation reused the original run's own RunID — a confirmation must be a genuinely independent \
-            run, never a replay.
-            """
+        guard case let .schemata(primary)? = primaryApplicationEvidence else {
+            return confirmation.schemataObservation == nil
+                ? nil : "it carries a schemata proof, but the run it confirms was not a schemata run."
         }
-        let chain = Result { try verifySchemataChain(confirmingObservation) }
+        guard confirmation.activation == nil else {
+            return "it carries isolated-mode activation evidence, which cannot prove a schemata run."
+        }
+        guard let observation = confirmation.schemataObservation else {
+            return confirmation.run.status == .infrastructureFailure ? nil : "it carries no schemata proof of its own."
+        }
+        let expected = primary.expectation
+        let confirming = observation.expectation
+        guard
+            confirming.mutationID == expected.mutationID, confirming.compilationUnitID == expected.compilationUnitID,
+            confirming.sourceEmbeddingID == expected.sourceEmbeddingID, confirming.selectorToken == expected.selectorToken
+        else {
+            return "its schemata proof is for a different mutation, compilation unit, embedding or token than the run it confirms."
+        }
+        guard confirming.runID != expected.runID, !earlierRunIDs.contains(confirming.runID) else {
+            return "it reused an earlier run's RunID — a confirmation must be a genuinely independent run, never a replay."
+        }
+        let chain = Result { try verifySchemataChain(observation) }
         guard case .success = chain else {
             return "the confirmation's own schemata chain could not be verified: \(schemataChainDiagnosis(chain))"
         }
@@ -92,6 +104,15 @@ extension MutationVerdictVerifier {
     /// gets compared against.
     private static func confirmKill(_ original: Classification, confirmation: ConfirmationObservation) -> Classification {
         let confirmingRun = confirmation.run
+        // A confirmation that never launched says nothing about the suite, so it is not flaky.
+        guard confirmingRun.status != .infrastructureFailure else {
+            return Classification(
+                outcome: .infrastructureFailure,
+                diagnosis: "\(original.diagnosis) The kill could not be confirmed: the second run could not execute (\(confirmingRun.diagnosis)).",
+                decidingRun: confirmingRun,
+                killConfirmation: killConfirmationRecord(.retestNotFailed, original: original, confirmingRun: confirmingRun)
+            )
+        }
         guard confirmingRun.status == .failed else {
             return Classification(
                 outcome: .flaky,
@@ -171,6 +192,13 @@ extension MutationVerdictVerifier {
     /// instead.
     private static func confirmCrash(_ original: Classification, confirmation: ConfirmationObservation) -> Classification {
         let confirmingRun = confirmation.run
+        guard confirmingRun.status != .infrastructureFailure else {
+            return Classification(
+                outcome: .infrastructureFailure,
+                diagnosis: "\(original.diagnosis) The crash could not be confirmed: the independent rebuild could not execute (\(confirmingRun.diagnosis)).",
+                decidingRun: confirmingRun
+            )
+        }
         guard confirmingRun.status == .crashed else {
             return Classification(
                 outcome: .flaky,
@@ -184,14 +212,12 @@ extension MutationVerdictVerifier {
         }
 
         let originalDiagnosis = original.decidingRun?.diagnosis ?? ""
-        let normalizedOriginal = originalDiagnosis.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalizedConfirming = confirmingRun.diagnosis.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard normalizedOriginal == normalizedConfirming else {
+        guard let originalRun = original.decidingRun, confirmingRun.reproducesCrash(of: originalRun) else {
             return Classification(
                 outcome: .flaky,
                 diagnosis: """
                 \(original.diagnosis) An independent rebuild of the identical mutant crashed \
-                again, but not for the same reason (originally: \(originalDiagnosis); the rebuild: \
+                again, but not for the same reason or in the same tests (originally: \(originalDiagnosis); the rebuild: \
                 \(confirmingRun.diagnosis)) — the pipeline is crashing inconsistently rather than \
                 reproducing the same failure, so this is not a proven kill.
                 """,
@@ -223,6 +249,16 @@ extension MutationVerdictVerifier {
 
     private static func confirmTimeout(_ original: Classification, confirmation: ConfirmationObservation) -> Classification {
         let confirmingRun = confirmation.run
+        // A budget that ran out between completed tests is not a timeout anyone observed: nothing
+        // hung, the selection may simply have been slow. It stays an unconfirmed timeout however
+        // the confirmation turned out.
+        guard original.decidingRun?.timeoutOrigin?.isObservedTimeout == true else {
+            return Classification(
+                outcome: .timedOut,
+                diagnosis: "\(original.diagnosis) The primary timeout was not an observed test-process timeout, so no confirmation can credit it as a kill.",
+                decidingRun: original.decidingRun
+            )
+        }
         if let problem = confirmationActivationBuildProblem(confirmation) {
             return Classification(
                 outcome: .infrastructureFailure,
@@ -232,6 +268,20 @@ extension MutationVerdictVerifier {
         }
         switch confirmingRun.status {
         case .timedOut:
+            guard confirmingRun.timeoutOrigin?.isObservedTimeout == true else {
+                return Classification(
+                    outcome: .timedOut,
+                    diagnosis: "\(original.diagnosis) The independent rebuild also ran out of time, but not as an observed test-process timeout, so the timeout is not confirmed.",
+                    decidingRun: confirmingRun
+                )
+            }
+            if let mismatch = TimeoutConfirmationBasis(primary: original.decidingRun, confirming: confirmingRun).mismatch {
+                return Classification(
+                    outcome: .timedOut,
+                    diagnosis: "\(original.diagnosis) The independent rebuild timed out again, but \(mismatch), so the two timeouts are not comparable and the timeout is not confirmed.",
+                    decidingRun: confirmingRun
+                )
+            }
             if let unproven = unprovenActivation(confirmation.applicationEvidence) {
                 return Classification(
                     outcome: .infrastructureFailure,
@@ -239,9 +289,13 @@ extension MutationVerdictVerifier {
                     decidingRun: confirmingRun
                 )
             }
+            let confirmingLimit = confirmingRun.timeoutLimitSeconds.map { "\($0)s" } ?? "an unrecorded limit"
+            let limitBasis = original.decidingRun?.timeoutOrigin == .process
+                ? "timed out again under a matching recorded limit (\(confirmingLimit))"
+                : "timed out under its own limit (\(confirmingLimit)); the primary timeout came from a shared batch whose limit belongs to no one mutant, so no limit was compared"
             return Classification(
                 outcome: .verifiedTimeout,
-                diagnosis: "\(original.diagnosis) Confirmed by an independent rebuild of the identical mutant: timed out again under the same limit.",
+                diagnosis: "\(original.diagnosis) Confirmed by an independent rebuild of the identical mutant: \(limitBasis).",
                 decidingRun: confirmingRun
             )
         case .infrastructureFailure:
@@ -253,14 +307,24 @@ extension MutationVerdictVerifier {
         case .passed, .failed, .crashed:
             // Not `confirmation.wasBatchAttributed`: that is a caller-
             // supplied duplicate of the primary run's own
-            // `isBatchAttributedTimeout`, decoded as untrusted the same way
+            // `timeoutOrigin == .sharedBatch`, decoded as untrusted the same way
             // `originalFailingTests`/`originalDiagnosis` were — a corrupted
             // or hand-edited entry could flip it to `true` for a primary
             // run that was never batch-attributed, promoting what should
             // stay `.flaky` into a trusted kill/survived/crash outcome via
             // `trustedTimeoutOutcome`. The primary run's own status and
             // flag are the only trustworthy source for this.
-            guard original.decidingRun?.status == .timedOut, original.decidingRun?.isBatchAttributedTimeout == true else {
+            guard original.decidingRun?.status == .timedOut, original.decidingRun?.timeoutOrigin == .sharedBatch else {
+                // Under a different limit the two runs disagree about nothing: a smaller budget running out
+                // says nothing about a larger one, so this is an unconfirmed timeout, not a flaky pipeline.
+                if original.decidingRun?.timeoutOrigin == .process,
+                   let mismatch = TimeoutConfirmationBasis(primary: original.decidingRun, confirming: confirmingRun).limitMismatch {
+                    return Classification(
+                        outcome: .timedOut,
+                        diagnosis: "\(original.diagnosis) The independent rebuild did not time out (\(confirmingRun.status.rawValue)), but \(mismatch), so the two runs are not comparable and the timeout is not confirmed.",
+                        decidingRun: confirmingRun
+                    )
+                }
                 return Classification(
                     outcome: .flaky,
                     diagnosis: """
@@ -275,44 +339,32 @@ extension MutationVerdictVerifier {
         }
     }
 
+    /// A batch-attributed timeout was never a finding about this mutant, so the independent rebuild's own
+    /// result is classified exactly like any primary run (`classify`); only the diagnosis records that it
+    /// replaced a timeout.
     private static func trustedTimeoutOutcome(original: Classification, confirmation: ConfirmationObservation) -> Classification {
         let confirmingRun = confirmation.run
-        switch confirmingRun.status {
-        case .passed:
-            let passing = classifyPassing(run: confirmingRun, applicationEvidence: confirmation.applicationEvidence, coverage: nil)
-            return Classification(
-                outcome: passing.outcome,
-                diagnosis: "\(original.diagnosis) Not confirmed as a timeout: an independent rebuild of the identical mutant ran to completion instead. \(passing.diagnosis)",
-                decidingRun: confirmingRun
-            )
-        case .failed:
-            if let unproven = unprovenActivation(confirmation.applicationEvidence) {
-                return Classification(
-                    outcome: .infrastructureFailure,
-                    diagnosis: "\(original.diagnosis) An independent rebuild's tests failed (\(confirmingRun.diagnosis)), but \(unproven) — a failure cannot be credited as a kill without proof the mutation caused it.",
-                    decidingRun: confirmingRun
-                )
-            }
-            return Classification(
-                outcome: .killedByAssertion,
-                diagnosis: "\(original.diagnosis) Not confirmed as a timeout: an independent rebuild of the identical mutant ran to completion instead. \(killedByAssertionDiagnosis(confirmingRun))",
-                decidingRun: confirmingRun
-            )
-        case .crashed:
-            if let unproven = unprovenActivation(confirmation.applicationEvidence) {
-                return Classification(
-                    outcome: .infrastructureFailure,
-                    diagnosis: "\(original.diagnosis) An independent rebuild's test runner crashed (\(confirmingRun.diagnosis)), but \(unproven) — a crash cannot be credited as a kill without proof the mutation caused it.",
-                    decidingRun: confirmingRun
-                )
-            }
-            return Classification(
-                outcome: .killedByCrash,
-                diagnosis: "\(original.diagnosis) Not confirmed as a timeout: an independent rebuild of the identical mutant crashed the test runner instead of hanging: \(confirmingRun.diagnosis)",
-                decidingRun: confirmingRun
-            )
-        case .timedOut, .infrastructureFailure:
-            preconditionFailure("trustedTimeoutOutcome is only reached for .passed/.failed/.crashed")
-        }
+        precondition(
+            confirmingRun.status == .passed || confirmingRun.status == .failed || confirmingRun.status == .crashed,
+            "trustedTimeoutOutcome is only reached for .passed/.failed/.crashed"
+        )
+        let reclassified = classify(run: confirmingRun, applicationEvidence: confirmation.applicationEvidence, coverage: nil)
+        return Classification(
+            outcome: reclassified.outcome,
+            diagnosis: "\(original.diagnosis) Not confirmed as a timeout: an independent rebuild of the identical mutant did not time out. \(reclassified.diagnosis)",
+            decidingRun: confirmingRun
+        )
+    }
+}
+
+public extension TestRunResult {
+    /// Whether this run crashed the same way as `original`: the same trimmed diagnosis and the same
+    /// failing-test set (the diagnosis names only the first few). A missing summary matches only another
+    /// missing one. Shared by `confirmCrash` and the runner's `crashedAgain` display flag.
+    func reproducesCrash(of original: TestRunResult) -> Bool {
+        status == .crashed
+            && diagnosis.trimmingCharacters(in: .whitespacesAndNewlines)
+            == original.diagnosis.trimmingCharacters(in: .whitespacesAndNewlines)
+            && summary.map { Set($0.failingTests) } == original.summary.map { Set($0.failingTests) }
     }
 }

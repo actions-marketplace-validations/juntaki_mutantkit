@@ -1,5 +1,6 @@
 import ArgumentParser
 import Foundation
+import MutationExecution
 import MutationModel
 import Reporting
 
@@ -37,21 +38,20 @@ struct InspectCommand: AsyncParsableCommand {
 
     func run() async throws {
         let root = common.resolvedProjectRoot
-        let loadedPlan = try MutationPlan.decode(from: Data(contentsOf: URL(fileURLWithPath: plan)))
+        let loadedPlan = try PlanFile.load(path: plan)
         let id = MutationID(rawValue: mutationID)
 
         guard let point = loadedPlan.mutations.first(where: { $0.id == id }) else {
-            try reportMissingMutation(id: id, loadedPlan: loadedPlan)
+            try reportMissingMutation(id: id, loadedPlan: loadedPlan, root: root)
             return
         }
 
         let descriptor = loadedPlan.operators.first { $0.id == point.operatorID }
-        let (loadedRun, result) = loadResult(for: id, root: root)
+        let binding = try loadBinding(plan: loadedPlan, point: point, root: root)
+        let shown = InspectReportBinding.shown(binding)
 
         if json {
-            try JSONOutput.emit(Self.agentEvidenceReport(
-                point: point, descriptor: descriptor, result: result, toolchain: loadedRun?.toolchain, projectRoot: root
-            ))
+            try emitAgentJSON(point: point, descriptor: descriptor, shown: shown, root: root)
             return
         }
 
@@ -90,7 +90,13 @@ struct InspectCommand: AsyncParsableCommand {
           occurrence  \(point.occurrenceIndex)
         """)
 
-        guard let result else {
+        if let reason = shown.notVerifiable {
+            print("\nOutcome not shown: \(reason).")
+            print("Re-run `mutantkit run` to record a bound report, or reproduce this mutant alone:")
+            print("  mutantkit reproduce \(point.id)")
+            return
+        }
+        guard let result = shown.result else {
             print("\nNo result yet. Run `mutantkit run`, or reproduce this mutant alone:")
             print("  mutantkit reproduce \(point.id)")
             return
@@ -117,13 +123,13 @@ struct InspectCommand: AsyncParsableCommand {
         }
 
         if let evidence = result.evidence {
-            printEvidence(evidence)
+            printEvidence(evidence, root: root, plan: loadedPlan, fresh: result.origin == .fresh)
         }
 
         print("Reproduce this mutant alone:\n  mutantkit reproduce \(point.id)")
     }
 
-    private func printEvidence(_ evidence: MutationEvidence) {
+    private func printEvidence(_ evidence: MutationEvidence, root: URL, plan: MutationPlan, fresh: Bool) {
         print("\nEvidence")
         print("  source before  \(evidence.sourceBeforeHash)")
         print("  source after   \(evidence.sourceAfterHash)")
@@ -143,7 +149,9 @@ struct InspectCommand: AsyncParsableCommand {
             // produced; this display never re-derives that judgment.
             let receiptStatus = observation.buildReceipt != nil ? "resolved" : "unresolved"
             print("  activation     schemata run \(observation.expectation.runID.rawValue.uuidString)")
-            print("                 build receipt \(receiptStatus), \(observation.transcript.records.count) transcript record(s)")
+            let transcriptStatus = observation.transcriptFailure.map { "transcript unreadable: \($0)" }
+                ?? "\(observation.transcript.records.count) transcript record(s)"
+            print("                 build receipt \(receiptStatus), \(transcriptStatus)")
         case nil:
             break
         }
@@ -154,7 +162,18 @@ struct InspectCommand: AsyncParsableCommand {
             print("\nTest command\n  \(test.displayString)")
         }
         if let artifact = evidence.resultArtifact {
-            print("\nResult bundle\n  \(artifact)")
+            // A reference is shown as the artifact only when the file is retained, still has the digest
+            // recorded with it, and its run is the report's. Anything else is not evidence.
+            let artifactsRoot = root.appendingPathComponent(".mutantkit/artifacts")
+            switch ResultArtifactStore.verify(
+                artifact, digest: evidence.resultArtifactDigest, under: artifactsRoot,
+                planID: plan.planID, workUnitID: plan.workUnitID, fresh: fresh
+            ) {
+            case .verified:
+                print("\nResult bundle\n  \(artifact)")
+            case let .notVerifiable(reason), let .failed(reason):
+                print("\nResult bundle\n  \(artifact) (not verifiable: \(reason))")
+            }
         }
         if let confirmation = evidence.crashConfirmation {
             printConfirmation(
@@ -234,7 +253,9 @@ extension InspectCommand {
     /// `cyclomatic_complexity` limits — both `--json` and the not-found
     /// exit code are preserved exactly as `run()` itself used to produce
     /// them inline.
-    func reportMissingMutation(id: MutationID, loadedPlan: MutationPlan) throws {
+    func reportMissingMutation(id: MutationID, loadedPlan: MutationPlan, root: URL) throws {
+        // An explicit --report is validated whatever the mutant's planning state.
+        if report != nil { _ = try loadBinding(plan: loadedPlan, point: nil, root: root) }
         if let skip = loadedPlan.skipped.first(where: { $0.id == id }) {
             if json {
                 try JSONOutput.emit(
@@ -247,25 +268,48 @@ extension InspectCommand {
             if let detail = skip.detail { print("  detail: \(detail)") }
             return
         }
+        let message = MissingMutationMessage.text(id: id, plan: loadedPlan, planPath: plan, reportPath: report)
         if json {
-            try JSONOutput.emit(ErrorJSON(error: "No mutation \(id) in \(plan)."))
+            try JSONOutput.emit(ErrorJSON(error: message))
         } else {
             // v0.5 Stable Contracts: diagnostics go to stderr, not stdout.
-            FileHandle.standardError.write(Data("No mutation \(id) in \(plan).\n".utf8))
+            StderrDiagnostics.note(message)
         }
         throw ExitCode(MutantKitExit.operationalError)
     }
 
-    /// Loads `.mutantkit/report.json` (or `--report`'s override) and this
-    /// mutation's own result from it, or `(nil, nil)` for anything from "no
-    /// report written yet" to "malformed JSON" — `inspect` is useful on a
-    /// plan alone, before anything has been run, so this is a soft miss,
-    /// never a thrown error.
-    func loadResult(for id: MutationID, root: URL) -> (run: RunReport?, result: MutationResult?) {
+    private func emitAgentJSON(
+        point: MutationPoint, descriptor: OperatorDescriptor?, shown: InspectReportBinding.Shown, root: URL
+    ) throws {
+        try JSONOutput.emit(Self.agentEvidenceReport(
+            point: point, descriptor: descriptor, result: shown.result, toolchain: shown.toolchain, projectRoot: root,
+            notVerifiable: shown.notVerifiable != nil
+        ))
+    }
+
+    /// Loads the report (`--report`, else `.mutantkit/report.json`) and binds it to the
+    /// selected plan, or returns `nil` when no default report exists yet: `inspect` is
+    /// useful on a plan alone. An explicit report that is missing, an unreadable or
+    /// malformed report, and a report of another plan are refused with a typed error
+    /// (exit 1; one JSON error document under `--json`), never shown as a miss.
+    func loadBinding(plan loadedPlan: MutationPlan, point: MutationPoint?, root: URL) throws -> InspectReportBinding.Outcome? {
         let reportURL = report.map { URL(fileURLWithPath: $0) } ?? root.appendingPathComponent(".mutantkit/report.json")
-        let loadedRun: RunReport? = (try? Data(contentsOf: reportURL))
-            .flatMap { try? RunReport.decode(from: $0) }
-        return (loadedRun, loadedRun?.results.first { $0.id == id })
+        do {
+            guard let loaded = try InspectReportBinding.load(at: reportURL, explicit: report != nil) else { return nil }
+            return try InspectReportBinding.bind(report: loaded, plan: loadedPlan, point: point)
+        } catch let failure as InspectReportBinding.Failure {
+            var message = failure.description
+            if case .planMismatch = failure {
+                // The ids above mean nothing to a reader; say which two files disagree.
+                message += " Report: \(reportURL.path); plan: \(plan)."
+            }
+            if json {
+                try JSONOutput.emitError(code: failure.code, message: message, remedy: failure.remedy)
+            } else {
+                StderrDiagnostics.note(message)
+            }
+            throw ExitCode(MutantKitExit.operationalError)
+        }
     }
 
     /// Builds the full `AgentEvidenceReport` for a mutation that exists in
@@ -275,7 +319,7 @@ extension InspectCommand {
     /// never inferred).
     static func agentEvidenceReport(
         point: MutationPoint, descriptor: OperatorDescriptor?, result: MutationResult?,
-        toolchain: ToolchainFingerprint?, projectRoot: URL
+        toolchain: ToolchainFingerprint?, projectRoot: URL, notVerifiable: Bool = false
     ) -> AgentEvidenceReport {
         AgentEvidenceReport(
             mutantId: point.id.rawValue,
@@ -291,7 +335,7 @@ extension InspectCommand {
                 sourceFileHash: point.sourceFileHash
             ),
             verdict: result?.outcome.rawValue,
-            verdictUnavailableReason: result == nil ? "noResultYet" : nil,
+            verdictUnavailableReason: notVerifiable ? "notVerifiable" : (result == nil ? "noResultYet" : nil),
             diagnosis: result?.diagnosis,
             origin: result?.origin.rawValue,
             durationSeconds: result?.durationSeconds,

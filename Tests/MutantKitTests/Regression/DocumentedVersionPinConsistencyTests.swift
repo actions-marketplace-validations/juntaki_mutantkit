@@ -51,7 +51,7 @@ struct DocumentedVersionPinConsistencyTests {
     }
 
     /// Every file a user reads before typing a version. `docs/` and
-    /// `skills/` are globbed rather than listed so a new document is
+    /// `plugins/` are globbed rather than listed so a new document is
     /// covered the day it is added, which is exactly when a stale pin is
     /// most likely to be copied into it.
     ///
@@ -74,7 +74,7 @@ struct DocumentedVersionPinConsistencyTests {
     private static var scannedFiles: [URL] {
         let root = repositoryRoot
         var files = [root.appendingPathComponent("README.md"), root.appendingPathComponent("action.yml")]
-        for directory in ["docs", "skills"] {
+        for directory in ["docs", "plugins"] {
             let base = root.appendingPathComponent(directory)
             guard let walker = FileManager.default.enumerator(at: base, includingPropertiesForKeys: nil) else { continue }
             for case let url as URL in walker where url.pathExtension == "md" {
@@ -344,6 +344,28 @@ struct DocumentedVersionPinConsistencyTests {
         )
     }
 
+    @Test("Release notes, plugin manifests and the Japanese README name the declared release")
+    func releaseArtifactsMatchTheDeclaredRelease() throws {
+        let root = Self.repositoryRoot
+        func read(_ path: String) throws -> String {
+            try String(contentsOf: root.appendingPathComponent(path), encoding: .utf8)
+        }
+        let declared = try #require(Self.declaredLatestRelease(in: try read("README.md")))
+
+        let notes = try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("Release-Notes").path)
+        let newest = notes.filter { $0.hasSuffix(".md") }.map { String($0.dropLast(".md".count)) }
+            .max { $0.compare($1, options: .numeric) == .orderedAscending }
+        #expect(newest == declared, "the newest Release-Notes file and README's latest release disagree")
+
+        for manifest in ["plugins/mutantkit/.claude-plugin/plugin.json", "plugins/mutantkit/.codex-plugin/plugin.json"] {
+            let json = try JSONSerialization.jsonObject(with: Data(try read(manifest).utf8)) as? [String: Any]
+            #expect(json?["version"] as? String == String(declared.dropFirst()), "\(manifest) is stale")
+        }
+
+        let japanese = Self.versionReferences(in: try read("README.ja.md"), file: "README.ja.md")
+        #expect(!japanese.isEmpty && japanese.allSatisfy { $0.version == declared }, "README.ja.md is stale")
+    }
+
     // MARK: - The scanner itself is tested, not assumed
 
     @Test("The scan catches the exact shape of the bug it exists to prevent")
@@ -502,6 +524,27 @@ struct SwiftSyntaxVersionPinConsistencyTests {
             overlay: \(overlayRequirements.sorted(by: { $0.key < $1.key }))
             """
         )
+    }
+
+    /// The Linux test file list and Linux targets are a second hand copy: a stale
+    /// one only fails on the published tree's Linux jobs.
+    @Test("The public overlay manifest builds the same Linux targets as the root one")
+    func overlayManifestAgreesOnTheLinuxBuild() throws {
+        let root = Self.packageResolved.deletingLastPathComponent()
+        let overlay = root.appendingPathComponent("oss-public/Package.swift")
+        guard FileManager.default.fileExists(atPath: overlay.path) else { return }
+
+        let rootSection = try Self.linuxSection(of: root.appendingPathComponent("Package.swift"))
+        let overlaySection = try Self.linuxSection(of: overlay)
+        #expect(rootSection == overlaySection, "copy the Linux section of Package.swift into oss-public/Package.swift")
+    }
+
+    /// From the Linux test source list to the end of the `#if os(Linux)` branch.
+    private static func linuxSection(of manifest: URL) throws -> String {
+        let text = try String(contentsOf: manifest, encoding: .utf8)
+        let start = try #require(text.range(of: "let portableTestSources"))
+        let end = try #require(text.range(of: "\n#else\n", range: start.upperBound ..< text.endIndex))
+        return String(text[start.lowerBound ..< end.lowerBound])
     }
 
     /// Every `.package(url: "…", from: "…")` line, as `url -> from`.

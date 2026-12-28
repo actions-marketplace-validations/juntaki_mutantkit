@@ -14,16 +14,17 @@ extension XcodeBuildAdapter: CoverageMeasuring {
     /// itself fails — coverage is opt-in evidence; its absence never
     /// becomes a fabricated claim.
     public func readCoverage(in workspace: URL, projectRoot: URL) async -> CoverageMap? {
-        guard let artifact = try? await build(in: workspace, enableCoverage: true) else { return nil }
-        guard let run = try? await runTests(
-            artifact: artifact,
-            in: workspace,
-            label: "coverage-baseline",
-            timeoutSeconds: configuration.timeouts.baselineSeconds,
-            enableCoverage: true
-        ), run.status == .passed, let bundle = run.resultArtifactPath else { return nil }
+        await withCoverageBuild(in: workspace, retryUnwrappedWhenBodyYieldsNothing: true) { artifact in
+            guard let run = try? await runTests(
+                artifact: artifact,
+                in: workspace,
+                label: "coverage-baseline",
+                timeoutSeconds: configuration.timeouts.baselineSeconds,
+                enableCoverage: true
+            ), run.status == .passed, let bundle = run.resultArtifactPath else { return nil }
 
-        return await XccovCoverageReader.read(archive: bundle, projectRoot: projectRoot)
+            return await XccovCoverageReader.read(archive: bundle, projectRoot: projectRoot)
+        }
     }
 }
 
@@ -63,7 +64,9 @@ extension XcodeBuildAdapter: TestSelecting {
     public func measurePerTestCoverage(
         artifact: BuildArtifact,
         in workspace: URL,
-        timeoutSeconds: Double
+        timeoutSeconds: Double,
+        // Attributes every test per test, whatever the files: this adapter does not scope.
+        scope _: Set<String>?, baselineTestDurations _: [String: Double]?
     ) async -> PerTestCoverageMap? {
         await PerTestCoverageProfileAttempt.resolve(
             fast: { await measurePerTestCoverageFast(artifact: artifact, in: workspace, timeoutSeconds: timeoutSeconds) },
@@ -76,7 +79,7 @@ extension XcodeBuildAdapter: TestSelecting {
         in workspace: URL,
         timeoutSeconds: Double
     ) async -> PerTestCoverageProfileAttempt {
-        .unavailable(reason: "no fast per-test coverage backend is implemented yet")
+        .noFastBackend
     }
 
     /// Runs every test the baseline bundle reports, one at a time, against
@@ -117,54 +120,69 @@ extension XcodeBuildAdapter: TestSelecting {
         timeoutSeconds: Double
     ) async -> PerTestCoverageMap? {
         let baselineBundle = resultBundlePath(in: workspace, label: "baseline")
-        let tests = await Self.enumerateTestIdentifiers(inBundle: baselineBundle)
-        guard !tests.isEmpty else { return nil }
-
-        guard let coverageArtifact = try? await build(in: workspace, enableCoverage: true) else { return nil }
+        let inventory = await Self.enumerateTestIdentifiers(inBundle: baselineBundle, tool: resultReader.tool)
+            .reconciled(withOnlyTestingSelectors: configuration.tests.targets)
+        // An unproven inventory is no attribution at all (whole-suite fallback), never a narrower one.
+        guard let proven = inventory.tests else {
+            if let reason = inventory.unknownReason, !Task.isCancelled {
+                StderrDiagnostics.warning("per-test coverage was not measured: \(reason)")
+            }
+            return nil
+        }
+        let tests = proven.sorted { ($0.target, $0.qualifiedName) < ($1.target, $1.qualifiedName) }
 
         // The loop, the retry policy and what becomes of a test that cannot
         // be proven are all `PerTestCoverageAttribution.attribute`'s — see
         // its doc comment. What is adapter-specific, and all that is left
         // here, is how one test is run and how its coverage is read back.
-        return await PerTestCoverageAttribution.attribute(
-            tests: tests, source: "xcodebuild-xccov-per-test",
-            progress: ProgressReporter(total: tests.count, label: "per-test coverage")
-        ) { test, attempt in
-            guard let run = try? await runTests(
-                artifact: coverageArtifact,
-                in: workspace,
-                // Distinct per attempt: a retry that reused the first
-                // attempt's bundle path would be read against whatever the
-                // failed attempt left behind, which is precisely the
-                // half-written state being retried past.
-                label: attempt == 1
-                    ? "pertest-\(test.onlyTestingArgument)"
-                    : "pertest-retry\(attempt)-\(test.onlyTestingArgument)",
-                timeoutSeconds: timeoutSeconds,
-                testFilters: [test.onlyTestingArgument],
-                enableCoverage: true
-            ) else { return nil }
-            guard run.status == .passed, let bundle = run.resultArtifactPath else { return nil }
-            return await XccovCoverageReader.read(archive: bundle, projectRoot: workspace)
+        return await withCoverageBuild(in: workspace) { coverageArtifact in
+            await PerTestCoverageAttribution.attribute(
+                tests: tests, source: "xcodebuild-xccov-per-test",
+                progress: ProgressReporter(total: tests.count, label: "per-test coverage")
+            ) { test, attempt in
+                guard let run = try? await runTests(
+                    artifact: coverageArtifact,
+                    in: workspace,
+                    // Distinct per attempt: a retry that reused the first
+                    // attempt's bundle path would be read against whatever the
+                    // failed attempt left behind, which is precisely the
+                    // half-written state being retried past.
+                    label: attempt == 1
+                        ? "pertest-\(test.onlyTestingArgument)"
+                        : "pertest-retry\(attempt)-\(test.onlyTestingArgument)",
+                    timeoutSeconds: timeoutSeconds,
+                    testFilters: [test.onlyTestingArgument],
+                    enableCoverage: true
+                ) else { return nil }
+                guard run.status == .passed, let bundle = run.resultArtifactPath else { return nil }
+                return await XccovCoverageReader.read(archive: bundle, projectRoot: workspace)
+            }
         }
     }
 
     /// Walks `xcresulttool get test-results tests` for one bundle, pulling
-    /// out every `Test Case` leaf and the `Unit test bundle` ancestor that
-    /// names its target — the two things `-only-testing:` needs. A `Test
-    /// Case` node's own `nodeIdentifier` is already shaped `Class/method()`
-    /// (confirmed against a real bundle), so no separate class-name
-    /// tracking is needed; only the trailing `()` is stripped.
-    static func enumerateTestIdentifiers(inBundle bundle: URL) async -> [TestIdentifier] {
-        guard FileManager.default.fileExists(atPath: bundle.path) else { return [] }
+    /// out every `Test Case` leaf and the test bundle ancestor that names its
+    /// target — the two things `-only-testing:` needs. The identifier's own
+    /// shape is described on `parseTestIdentifiers`.
+    static func enumerateTestIdentifiers(
+        inBundle bundle: URL,
+        tool: ScaledReadOnlyTool = .hostLoadScaled(name: "xcresulttool", baseSeconds: ToolBudgets.readOnlyToolSeconds)
+    ) async -> TestInventory {
+        guard FileManager.default.fileExists(atPath: bundle.path) else {
+            return .unknown(.enumerationFailed("baseline result bundle is missing"))
+        }
 
-        let result = try? await ProcessSupervisor.run(
-            executable: ToolPaths.xcrun,
-            arguments: ["xcresulttool", "get", "test-results", "tests", "--path", bundle.path, "--compact"],
-            workingDirectory: bundle.deletingLastPathComponent(),
-            timeoutSeconds: 120
-        )
-        guard let result, result.succeeded else { return [] }
+        let result: ProcessResult
+        do {
+            result = try await tool.run(
+                ToolPaths.xcrun,
+                ["xcresulttool", "get", "test-results", "tests", "--path", bundle.path, "--compact"],
+                in: bundle.deletingLastPathComponent()
+            )
+        } catch {
+            return .unknown(.enumerationFailed("\(error)"))
+        }
+        if let reason = TestInventory.gate(result) { return .unknown(reason) }
         return parseTestIdentifiers(result.standardOutput)
     }
 
@@ -172,31 +190,19 @@ extension XcodeBuildAdapter: TestSelecting {
     /// for tests so a captured document can drive the walk without a
     /// toolchain or a real bundle.
     ///
-    /// `qualifiedName`'s own doc comment describes `"<Class>/<method>"` —
-    /// true for XCTest, whose `nodeIdentifier` is exactly that shape
-    /// (`"AddTests/testAdd()"`, confirmed by `XcodeTestIdentifierEnumerationTests`'
-    /// own captured fixture). A Swift Testing `nodeIdentifier` is shaped
-    /// differently — confirmed by direct reproduction against a real
-    /// Xcode/iOS-Simulator Swift Testing target: it is
-    /// `"<Target>/<method>()"` (the *target* name, never the enclosing
-    /// `@Suite`'s own name, which never appears in the identifier at all)
-    /// — so `qualifiedName` for a Swift Testing test ends up
-    /// `"<Target>/<method>"`, not `"<Class>/<method>"`. This looks
-    /// unusual next to the XCTest case, but it is exactly what makes
-    /// `onlyTestingArgument` (`target + "/" + qualifiedName + "()"`)
-    /// produce the one filter shape `xcodebuild -only-testing:` actually
-    /// matches for a Swift Testing function — empirically, that shape is
-    /// `<Target>/<Target>/<method>()` (the target name doubled), not
-    /// `<Target>/<SuiteName>/<method>()` as the XCTest-shaped convention
-    /// would suggest. See `TestIdentifier.onlyTestingArgument`'s own doc
-    /// comment for the full account, including why this was previously
-    /// silently broken (missing `()`, not this target-doubling shape).
-    static func parseTestIdentifiers(_ data: Data) -> [TestIdentifier] {
+    /// A `Test Case` node's `nodeIdentifier` is `<Suite>/<method>()` for XCTest and Swift Testing
+    /// alike. Swift Testing uses the suite *type* names (all of them when nested, never a `@Suite`
+    /// display name), gives a function outside any suite just `<method>()`, and a parameterized one
+    /// `<method>(label:)`. The target is not part of it (Swift Testing shapes captured on macOS).
+    static func parseTestIdentifiers(_ data: Data) -> TestInventory {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let testNodes = root["testNodes"] as? [[String: Any]]
-        else { return [] }
+        else { return .unknown(.malformedDocument) }
 
         var found: [TestIdentifier] = []
+        // A `Test Case` node that cannot become an identifier (no identifier, or no enclosing test
+        // bundle) is a test the enumeration cannot name, which makes the inventory unknown, never smaller.
+        var unrecognized: [String] = []
         func walk(_ node: [String: Any], target: String?) {
             let nodeType = node["nodeType"] as? String
             // `xcresulttool` names a UI test target's own bundle node "UI
@@ -212,10 +218,13 @@ extension XcodeBuildAdapter: TestSelecting {
             // test's own identifiers, even though the test genuinely ran.
             let currentTarget = isTestBundleNode(nodeType) ? (node["name"] as? String) : target
 
-            if nodeType == "Test Case", let currentTarget,
-               let identifier = node["nodeIdentifier"] as? String {
-                let qualifiedName = identifier.hasSuffix("()") ? String(identifier.dropLast(2)) : identifier
-                found.append(TestIdentifier(target: currentTarget, qualifiedName: qualifiedName))
+            if nodeType == "Test Case" {
+                if let currentTarget, let identifier = node["nodeIdentifier"] as? String, !identifier.isEmpty {
+                    let qualifiedName = identifier.hasSuffix("()") ? String(identifier.dropLast(2)) : identifier
+                    found.append(TestIdentifier(target: currentTarget, qualifiedName: qualifiedName))
+                } else {
+                    unrecognized.append((node["name"] as? String) ?? "<unnamed Test Case>")
+                }
             }
 
             for child in (node["children"] as? [[String: Any]]) ?? [] {
@@ -223,7 +232,7 @@ extension XcodeBuildAdapter: TestSelecting {
             }
         }
         for node in testNodes { walk(node, target: nil) }
-        return found
+        return .make(recognized: found, unrecognized: unrecognized)
     }
 
     /// Whether an `xcresulttool` `nodeType` names a test-bundle-level node —

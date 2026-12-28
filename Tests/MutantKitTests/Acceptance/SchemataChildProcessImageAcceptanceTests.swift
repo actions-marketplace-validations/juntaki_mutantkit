@@ -86,7 +86,7 @@ struct SchemataChildProcessImageAcceptanceTests {
     """
 
     private func stagePackage() throws -> URL {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("mutantkit-child-process-image-\(UUID().uuidString)")
+        let directory = TestTemp.root.appendingPathComponent("mutantkit-child-process-image-\(UUID().uuidString)")
         let files: [(String, String)] = [
             ("Package.swift", """
             // swift-tools-version:6.0
@@ -138,7 +138,7 @@ struct SchemataChildProcessImageAcceptanceTests {
                 toolVersion: "0.0.0", toolCommitSHA: String(repeating: "0", count: 40), swiftVersion: "6.0", swiftSyntaxVersion: "600.0.0",
                 xcodeVersion: nil
             ),
-            configurationHash: configuration.configurationHash,
+            configurationHash: try configuration.configurationHash,
             sourceFileHashes: [Self.gatePath: ContentHash.of(Self.gateSource)],
             mutations: points, skipped: [], operators: [BoolLiteralInversionOperator.descriptor]
         )
@@ -180,8 +180,8 @@ struct SchemataChildProcessImageAcceptanceTests {
     @Test("A mutation only the child executable runs is a verified kill, in the executable's own image, with the same verdict as isolated")
     func childProcessActivationIsProven() async throws {
         let project = try stagePackage()
-        let isolatedScratch = FileManager.default.temporaryDirectory.appendingPathComponent("mutantkit-child-iso-\(UUID().uuidString)")
-        let schemataScratch = FileManager.default.temporaryDirectory.appendingPathComponent("mutantkit-child-sch-\(UUID().uuidString)")
+        let isolatedScratch = TestTemp.root.appendingPathComponent("mutantkit-child-iso-\(UUID().uuidString)")
+        let schemataScratch = TestTemp.root.appendingPathComponent("mutantkit-child-sch-\(UUID().uuidString)")
         for directory in [isolatedScratch, schemataScratch] {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         }

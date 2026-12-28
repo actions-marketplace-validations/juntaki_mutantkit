@@ -1,6 +1,5 @@
 import ArgumentParser
 import Foundation
-import MutationExecution
 import MutationModel
 
 /// Rebuilds one mutant, alone, in a sandbox you can keep.
@@ -38,20 +37,22 @@ struct ReproduceCommand: AsyncParsableCommand {
         var settings = try ConfigurationLoader.load(explicitPath: common.configPath, projectRoot: root)
         try overrides.apply(to: &settings)
 
-        try ConfigurationPreflight.run(settings)
+        try ConfigurationPreflight.run(settings, projectRoot: root)
 
         let loadedPlan = try loadPlan()
         let id = MutationID(rawValue: mutationID)
 
         guard let point = loadedPlan.mutations.first(where: { $0.id == id }) else {
             // v0.5 Stable Contracts: diagnostics go to stderr, not stdout.
-            FileHandle.standardError.write(Data("No mutation \(id) in \(plan).\n".utf8))
+            StderrDiagnostics.note(MissingMutationMessage.text(id: id, plan: loadedPlan, planPath: plan, reportPath: nil))
             throw ExitCode(MutantKitExit.operationalError)
         }
 
-        let (sandbox, layout) = try await prepareFreshSandbox(root: root, settings: settings, mutationID: point.id.rawValue)
+        let reproduction = try await prepareFreshSandbox(root: root, settings: settings, mutationID: point.id.rawValue)
 
-        let target = sandbox.workspaceRoot.appendingPathComponent(point.file)
+        let sandbox = reproduction.sandbox
+        let layout = reproduction.layout
+        let target = try resolveMutationTarget(point, in: sandbox, workspaces: reproduction.workspaces)
         let applied = try applyAndReportMutation(point, fileAt: target)
 
         guard run || replay else {
@@ -78,7 +79,7 @@ struct ReproduceCommand: AsyncParsableCommand {
         \(snapshot.loadAverage1Minute.formatted(.number.precision(.fractionLength(2))))/\
         \(snapshot.loadAverage5Minute.formatted(.number.precision(.fractionLength(2))))/\
         \(snapshot.loadAverage15Minute.formatted(.number.precision(.fractionLength(2)))) load, \
-        \(snapshot.freeMemoryBytes.map { "\($0 / 1_048_576) MB free" } ?? "memory unknown"), \
+        \(snapshot.availableMemoryBytes.map { "\($0 / 1_048_576) MB available" } ?? "memory unknown"), \
         \(snapshot.runLockFilesPresent) run lock(s) present
         """)
 
@@ -96,7 +97,7 @@ struct ReproduceCommand: AsyncParsableCommand {
     /// pick.
     private func loadPlan() throws -> MutationPlan {
         try MutantKitExit.onFailure {
-            try MutationPlan.decode(from: Data(contentsOf: URL(fileURLWithPath: plan)))
+            try PlanFile.load(path: plan)
         }
     }
 }

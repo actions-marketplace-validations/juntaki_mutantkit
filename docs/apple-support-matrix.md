@@ -69,7 +69,7 @@ version does MutantKit need" — this matrix answers them separately.
 | macOS / Xcode (developing, building, and CI-testing MutantKit itself) | **Xcode 27.0**, pinned (baseline) | **Supported**, CI-enforced | Every macOS job across `ci.yml`/`release.yml`/`release-validation.yml`/`action-smoke-test.yml`/`fuzz.yml` runs on GitHub's `xcode-27` runner image (preview) and explicitly runs `sudo xcode-select -s /Applications/Xcode_27.0.app` before building, not the image's implicit default. `ci.yml`'s `lint` job and `release-validation.yml`'s `release-package` job fail the build if the selected Xcode does not report exactly `27.0`; jobs that previously used the implicit default carry the same assertion. A unit test (`WorkflowXcodePinTests`) fails if a macOS job loses its pin. |
 | Xcode 26.6 (compatibility lane) | macOS 26 + **Xcode 26.6**, pinned | **Supported**, CI-enforced, reduced | Required by `ci.yml`'s `merge-gate`, on the `macos-26` image with `xcode-select -s /Applications/Xcode_26.6.app`: the unit tests (`unit-xcode-26`) and, in `acceptance-xcode-26`, the SwiftPM package (`swift-package`), local path dependency (`local-path-dependencies`) and Xcode project isolated (`xcode-project-isolated`) fixtures. Not run on 26.6: SwiftPM schemata, Xcode project schemata, workspace, XCUITest, batch testing and coverage selection fixtures, the differential and runtime-artifact jobs, lint, release validation and the action smoke tests. |
 | CodeQL | Xcode 26.6 on `macos-26` | Scanned | `codeql.yml` stays on `macos-26` with Xcode 26.6: CodeQL's Swift support for the Swift 6.4 toolchain is not confirmed, so the analysis does not run on Xcode 27. |
-| Swift | 6.0+ | **Supported**, hard-enforced | `Package.swift:1` — `// swift-tools-version:6.0`, unchanged since the project's first commit; SwiftPM refuses to resolve a `6.0`-tools package on an older toolchain, so this floor cannot silently regress |
+| Swift | 6.2+ | **Supported**, hard-enforced | `Package.swift` declares `// swift-tools-version:6.0`, but its exact-pinned swift-crypto 5.x dependency is a 6.2-tools package, so SwiftPM refuses to resolve MutantKit on an older toolchain; the oldest CI lane (Xcode 26.6) ships Swift 6.2 |
 | Intel Mac | building from source only, no prebuilt binary | **Supported** for source builds, **unsupported** for `brew install`'s prebuilt path | `README.md`'s own `### Building from source`: "platforms the prebuilt binary does not cover yet (Intel Macs, ...)" |
 
 The macOS 14+ deployment target (compiled-artifact compatibility) and the
@@ -156,14 +156,14 @@ table names the test framework each is proven against:
 | Selection mechanism | XCTest | Swift Testing |
 |---|---|---|
 | `-only-testing:` (unbatched, `selectCoveringTests` alone) | **Supported** — `XcodeCoverageSelectionAcceptanceTests` | **Supported** — `XcodeSwiftTestingAcceptanceTests.swiftTestingCoverageSelectionNarrowsAttribution` |
-| Batched `.xctestrun` `OnlyTestIdentifiers` (`testBatchSize` + `selectCoveringTests`) | **Supported** — `XcodeBatchTestingAcceptanceTests` | **Supported** — `XcodeBatchTestingSwiftTestingAcceptanceTests`, confirming empirically that the bare `qualifiedName` (no trailing `()`) is the correct `OnlyTestIdentifiers` form for a Swift Testing target, against a real `xcodebuild` batch run |
+| Batched `.xctestrun` `OnlyTestIdentifiers` (`testBatchSize` + `selectCoveringTests`) | **Supported** — `XcodeWaveEarlyKillAcceptanceTests` | **Supported** — `XcodeBatchTestingSwiftTestingAcceptanceTests`, confirming empirically that the bare `qualifiedName` (no trailing `()`) is the correct `OnlyTestIdentifiers` form for a Swift Testing target, against a real `xcodebuild` batch run |
 
 `testBatchSize` remains a non-default, opt-in setting: it is slower than
 `simulatorPool` at scale and is kept for CI runners that restrict
 simulator-clone provisioning (see `docs/execution.md`).
 
 **Known coverage limits:** both batched-selection
-acceptance suites (`XcodeBatchTestingAcceptanceTests` and its Swift Testing
+acceptance suites (`XcodeWaveEarlyKillAcceptanceTests` and its Swift Testing
 mirror) exercise exactly one shape — two mutants whose selection is the
 identical two-test pair, landing in one batch, everything killed as
 expected. Neither one separately proves single-sided narrowing within a
@@ -239,20 +239,21 @@ The public repo's `.github/workflows/ci.yml`, run on every push/PR (no
   cognitive-complexity gate, `swiftlint analyze`).
 - **`unit`** — the full `swift test` unit suite, once, no fast/system
   split.
-- **`acceptance`** — a matrix of all 19 fixtures from
-  `Scripts/ci-fixtures.json` (6 host-only SwiftPM, 13 requiring a real iOS
-  Simulator), each job doing its own build; there is no shared `build` job
-  and no path-based narrowing — every fixture runs on every push.
-- **`ror-schemata-differential`** and **`ios-simulator-schemata-runtime`**
-  prove the schemata runtime's real linked behavior (not just lowered
-  source), on macOS and iOS Simulator respectively.
-- **`merge-gate`** — the one required status. With no `route` job there is
-  no execution plan to derive an expectation from, so it instead asserts,
-  unconditionally, that `lint`, `complexity`, `unit`, `acceptance`,
-  `ror-schemata-differential`, and `ios-simulator-schemata-runtime` all
-  report `success` — a skip or cancellation on any of them fails the gate,
-  by the same "no plan, so nothing here is ever a deliberate skip"
-  reasoning as its own comment states.
+- **`matrix`** — reads `Scripts/ci-fixtures.json`, the one definition of the
+  acceptance matrix, and hands its fixtures to `acceptance` (all of them)
+  and `acceptance-xcode-26` (those flagged `xcode26`).
+- **`acceptance`** — one job per fixture in that file, each doing its own
+  build; there is no shared `build` job and no path-based narrowing — every
+  fixture runs on every push. Each job passes only if every suite named in
+  its fixture's `filter` executed at least one test (read from SwiftPM's
+  structured xunit results, not a log line count).
+- **`ror-schemata-differential`** and the **`xcode-project-schemata`**
+  acceptance fixture prove the schemata runtime's real linked behavior (not
+  just lowered source), on macOS and iOS Simulator respectively.
+- **`merge-gate`** — the one required status. It reads the result of every
+  job in its own `needs:` list and requires each to be `success` — a skip
+  or cancellation (including the `matrix` job failing, which skips the
+  acceptance jobs) fails the gate.
 
 Separately, `.github/workflows/release-validation.yml` (`workflow_dispatch`
 only — deliberately not run on every push, since it costs real minutes on
@@ -274,7 +275,7 @@ every push (`ci.yml`) or before every release (`release-validation.yml`).
 
 | Axis | Status |
 |---|---|
-| Swift 6.0+ (build MutantKit) | Supported, hard-enforced by `Package.swift` |
+| Swift 6.2+ (build MutantKit) | Supported, hard-enforced by `Package.swift` (its swift-crypto 5.x dependency requires Swift 6.2; Xcode 26.6 is the oldest CI lane) |
 | Xcode 27.0, pinned / macOS 14+ Apple Silicon runtime (develop, build, CI-test MutantKit) | Supported, CI-enforced on the preview `xcode-27` image (`xcode-select -s` pin in every macOS job; `lint` and `release-package` fail on drift) |
 | Xcode 26.6 compatibility lane | Supported, CI-enforced, reduced (unit tests, SwiftPM package, local path dependencies, Xcode project isolated); CodeQL stays on 26.6 |
 | Target project's own toolchain (older than Xcode 26.6) | Best-effort, untested — no compatibility CI lane maintained |

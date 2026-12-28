@@ -139,19 +139,19 @@ struct XcodeBuildAdapterDerivedDataPathTests {
 
     @Test("No configured path resolves under the workspace's own .mutantkit directory")
     func defaultsUnderWorkspace() {
-        let path = adapter(derivedDataPath: nil).derivedDataPath(in: Self.workspace)
+        let path = adapter(derivedDataPath: nil).invocationShape.derivedDataPath(in: Self.workspace)
         #expect(path.path == Self.workspace.appendingPathComponent(".mutantkit/DerivedData").path)
     }
 
     @Test("A relative configured path resolves against the workspace")
     func relativePathResolvesAgainstWorkspace() {
-        let path = adapter(derivedDataPath: "Build/DD").derivedDataPath(in: Self.workspace)
+        let path = adapter(derivedDataPath: "Build/DD").invocationShape.derivedDataPath(in: Self.workspace)
         #expect(path.path == Self.workspace.appendingPathComponent("Build/DD").path)
     }
 
     @Test("An absolute configured path is still returned unchanged, as a defensive fallback")
     func absolutePathFallsBackToItself() {
-        let path = adapter(derivedDataPath: "/tmp/SharedDerivedData").derivedDataPath(in: Self.workspace)
+        let path = adapter(derivedDataPath: "/tmp/SharedDerivedData").invocationShape.derivedDataPath(in: Self.workspace)
         #expect(path.path == "/tmp/SharedDerivedData")
     }
 }
@@ -233,9 +233,9 @@ struct DiagnosticsDerivedDataTests {
     /// often the only check that actually ran against this exact workspace.
     @Test("A relative path that resolves outside the workspace through a symlink is reported as unsafe")
     func symlinkEscapingPathIsWarned() throws {
-        let workspace = FileManager.default.temporaryDirectory
+        let workspace = TestTemp.root
             .appendingPathComponent("MutantKit-DiagnosticsDerivedDataTests-\(UUID().uuidString)")
-        let outsideTarget = FileManager.default.temporaryDirectory
+        let outsideTarget = TestTemp.root
             .appendingPathComponent("MutantKit-DiagnosticsDerivedDataTests-outside-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: outsideTarget, withIntermediateDirectories: true)

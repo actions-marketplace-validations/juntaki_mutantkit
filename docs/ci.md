@@ -20,8 +20,8 @@ Beyond `mode`/`version`/`diff`:
 ## Version pinning
 
 An explicit `version:` always wins. Otherwise, pinning the action itself to a
-release tag also pins the binary — `uses: juntaki/mutantkit@v1.3.2` installs
-`v1.3.2`, no separate `version:` needed. Only a ref that is not itself a
+release tag also pins the binary — `uses: juntaki/mutantkit@v1.4.0` installs
+`v1.4.0`, no separate `version:` needed. Only a ref that is not itself a
 release tag (`uses: juntaki/mutantkit@main`, or a local `uses: ./` checkout
 of this repo) falls back to the floating `latest` GitHub Release, and says
 so with a visible `::warning::` in the log — that is the one case where the
@@ -39,7 +39,8 @@ actionable message if it does not, rather than fetching one on your behalf
 or letting `mutantkit plan` fail confusingly several lines later. A
 diff-scoped run never applies a baseline for gate's regression checks (see
 below) — the project's own `mutantkit.yml` still owns thresholds and report
-formats.
+formats. `mutantkit.yml` must set at least one `qualityGate` threshold: with none, the gate step
+exits `1` (`noThresholdsConfigured`) rather than reporting a pass that checked nothing.
 
 ## Baseline
 
@@ -52,6 +53,24 @@ one — its score has a different denominator — so a diff-scoped run never
 applies a restored baseline, cached or not; if `regression`/`survived` are
 configured, `gate` fails closed on the missing baseline rather than
 comparing mismatched scopes (see [Quality gate](../README.md#quality-gate-turning-a-score-into-a-merge-decision)).
+When a baseline is supplied, `gate` checks each regression axis twice and the
+drop must stay within the configured maximum on both: on the mutants present in
+both reports (matched by mutation ID, so added or removed mutants cannot move
+it), and on the whole current report against the baseline narrowed to the files
+both reports mutated (so a weak addition still lowers the score). The failure
+message states how many mutants were shared, added and removed. Plan IDs are not
+compared, so a baseline from an earlier commit works. An axis with no
+denominator on either side, or among the mutants they share, fails as `regressionUnavailable`; a baseline that
+shares no mutated file or mutant with the current report fails as
+`baselineIncompatible`.
+Before using either report, `gate` re-checks it against itself using only what
+the report stores: the stored score must equal the re-tally of the stored
+results (the check `trust` runs), the stored integrity must count as many
+classified results as the report holds, and no mutation may appear twice. A contradiction fails the gate
+as `reportInconsistent` (current report) or `baselineInconsistent` (`--baseline`,
+checked only when a regression threshold uses it), with exit code `4`. Evidence
+a report does not carry is not a contradiction, and passing does not prove the
+raw evidence; use `trust` with the plan and evidence archive for that.
 A `pull_request` run never writes a new baseline, so a PR cannot mutate the
 target branch's own baseline before merging. A same-commit workflow rerun
 reuses its own already-saved baseline rather than erroring on a cache-key
@@ -59,11 +78,19 @@ collision.
 
 ## Reading the result
 
-The action's own exit code is `mutantkit gate`'s — `0` (passed), `1`
-(operational error: doctor/plan/run could not proceed, or `gate` itself
-could not read a report), `2` (integrity failure: the run completed but its
-invariants did not reconcile, so no score exists to gate), or `4` (a trusted
-report missed a configured threshold). The job summary ($GITHUB_STEP_SUMMARY)
+The action's own exit code is `mutantkit run`'s if `run` failed, otherwise
+`mutantkit gate`'s. `gate` still runs after a failed `run` so its verdict and
+the report stay available as diagnostics, but a passing gate never turns a
+failed `run` into success. Codes: `0` (passed), `1` (operational error:
+doctor/plan/run could not proceed, `gate` could not read a report or resolve
+its quality policy, or its result could not be persisted), `2` (integrity
+failure: the run completed but its invariants did not reconcile, so no score
+exists to gate), `4` (a trusted report missed a configured threshold), `6`
+(`run` qualification failed), or `7` (`run` was interrupted; the report, if
+any, is partial), or `8` (more than 10% of the attempted mutants ended as infrastructure failures, so the
+score is not a measurement; `gate` fails the same report as `infrastructureResults` with `4`, see
+[the CLI contract](cli-contract.md#runs-dominated-by-infrastructure-results)). A failed run also never becomes the next baseline.
+The job summary ($GITHUB_STEP_SUMMARY)
 reports which case occurred without recomputing the verdict itself, and the
 artifact (`report.json`, `gate-result.json`, `report.html`, `summary.md`) is
 uploaded regardless of which one it was — a failing or inconclusive gate is
@@ -92,7 +119,10 @@ completion, so an interrupted run resumes rather than restarting.
 slice of the project, not the whole thing, and `mutantkit history` is meant
 to show whole-project results. `mutantkit merge` records the real, combined
 score itself, so this is the one command in the recipe above that needs no
-flag to do the right thing.
+flag to do the right thing. Every history record is labelled with its
+`scope` (`whole`, `diff`, `partial` for a shard, a subset or a budget-sampled plan, `unknown` for a
+record written before scopes existed) and `mutantkit history --scope whole`
+shows only whole-plan results.
 
 On GitHub Actions specifically, add `github-actions` to `reports:` (or
 `--report github-actions`) and surviving mutants show up as inline
@@ -111,6 +141,14 @@ few actionable mutants in review rather than a full report nobody reads:
 | PR        | changed declarations, under budget | high confidence only  |
 | Nightly   | affected modules                   | default               |
 | Weekly    | whole project                      | including experimental |
+
+The diff scope is the working tree against the base: tracked changes (staged
+or not) plus untracked, non-ignored `.swift` files, which count as fully
+changed (symbolic links, binary files and paths the planner never mutates, such
+as `Pods/`, `.build/` and package manifests, are skipped, as everywhere else).
+An untracked nested git repository, or an untracked file that cannot be read,
+stops the run with an error naming it, rather than being left out. An unstaged rename therefore puts
+the whole renamed file in scope until it is staged.
 
 Diff-scoped PR runs do not replace full runs: mutants relevant to a change
 routinely live outside the changed lines, which is what nightly and weekly

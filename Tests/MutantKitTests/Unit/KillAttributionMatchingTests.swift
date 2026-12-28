@@ -150,15 +150,13 @@ struct KillAttributionMatchingTests {
         #expect(MutationVerdictVerifier.currentVersion >= 16)
     }
 
-    @Test("A cached kill stamped by the previous version is a miss, and a colliding one never reloads as a kill")
+    @Test("A colliding cached kill never reloads as a kill")
     func cacheDoesNotServeCollidingKills() async throws {
         struct RawCacheRecord: Codable {
             let key: MutationResultCache.Key
             let observations: MutationObservations
-            let verificationVersion: Int
-            let executionVersion: Int
         }
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("kill-matching-cache-\(UUID().uuidString)")
+        let root = TestTemp.root.appendingPathComponent("kill-matching-cache-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let point = try makeAnchoredPoint()
@@ -170,23 +168,9 @@ struct KillAttributionMatchingTests {
         let colliding = Self.colliding
         let collided = try observations(failing: colliding.failing, selected: colliding.selected)
 
-        let previous = MutationResultCache.Key(mutationID: point.id, contextDigest: "version-14")
-        try JSONEncoder().encode(RawCacheRecord(
-            key: previous, observations: collided, verificationVersion: 14, executionVersion: ExecutionImplementationVersion.current
-        )).write(to: file(previous))
-        #expect(await cache.load(previous, point: point, planID: Self.planID, workUnitID: Self.workUnitID) == nil)
-
-        let previousVersion = MutationResultCache.Key(mutationID: point.id, contextDigest: "version-15")
-        try JSONEncoder().encode(RawCacheRecord(
-            key: previousVersion, observations: collided, verificationVersion: 15,
-            executionVersion: ExecutionImplementationVersion.current
-        )).write(to: file(previousVersion))
-        #expect(await cache.load(previousVersion, point: point, planID: Self.planID, workUnitID: Self.workUnitID) == nil)
-
         let current = MutationResultCache.Key(mutationID: point.id, contextDigest: "version-current")
         try JSONEncoder().encode(RawCacheRecord(
-            key: current, observations: collided, verificationVersion: MutationVerdictVerifier.currentVersion,
-            executionVersion: ExecutionImplementationVersion.current
+            key: current, observations: collided
         )).write(to: file(current))
         let loaded = await cache.load(current, point: point, planID: Self.planID, workUnitID: Self.workUnitID)
         #expect(loaded?.outcome != .killedByAssertion)
@@ -196,7 +180,7 @@ struct KillAttributionMatchingTests {
     func checkpointIsReverified() async throws {
         let point = try makeAnchoredPoint()
         let plan = makePlan(mutations: [point])
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("kill-matching-\(UUID().uuidString).jsonl")
+        let url = TestTemp.root.appendingPathComponent("kill-matching-\(UUID().uuidString).jsonl")
         defer { try? FileManager.default.removeItem(at: url) }
         let store = CheckpointStore(url: url, policy: Self.policy)
         let colliding = Self.colliding

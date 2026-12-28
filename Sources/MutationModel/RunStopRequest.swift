@@ -76,6 +76,16 @@ public final class RunStopRequest: @unchecked Sendable {
     }
 }
 
+public extension RunReport {
+    /// What a reader of a partial report is told to do next. The schemata strategy keeps no checkpoint: what
+    /// finished is in the report and nothing is saved for a later run.
+    var partialRunGuidance: String {
+        executionStrategy?.requested == .schemata
+            ? "Nothing is saved for resume; run the command again to start over."
+            : "Resume the run to finish it."
+    }
+}
+
 /// Recorded on a `RunReport` that covers only part of its plan because the run
 /// was interrupted. Its presence is the whole "this is partial" statement; the
 /// report's integrity record independently lists every unfinished mutant, so
@@ -87,10 +97,20 @@ public struct RunInterruption: Codable, Sendable, Equatable {
     public let completedMutants: Int
     /// Planned mutants in total.
     public let plannedMutants: Int
+    /// Only on a merged report: the positions (in the merge's report list) of
+    /// the shard reports that were interrupted. `nil` for a single run.
+    public let shardReportIndexes: [Int]?
 
-    public init(signal: String, completedMutants: Int, plannedMutants: Int) {
+    public init(signal: String, completedMutants: Int, plannedMutants: Int, shardReportIndexes: [Int]? = nil) {
         self.signal = signal
         self.completedMutants = completedMutants
         self.plannedMutants = plannedMutants
+        self.shardReportIndexes = shardReportIndexes
+    }
+
+    /// What interrupted the run, naming the interrupted shards of a merged report.
+    public var cause: String {
+        guard let shards = shardReportIndexes, !shards.isEmpty else { return signal }
+        return "\(signal) in shard report index \(shards.map(String.init).joined(separator: ", ")) (0-based, merge input order)"
     }
 }

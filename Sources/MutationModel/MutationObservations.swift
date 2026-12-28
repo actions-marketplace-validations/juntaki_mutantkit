@@ -17,10 +17,14 @@ public struct BuildObservation: Codable, Sendable {
 
     public let outcome: Outcome
     public let durationSeconds: Double?
+    /// The primary crashed build and its independent rebuild. `nil` when no rebuild ran, and for a record from
+    /// before this field existed: the verifier never reads a confirmed crash without it as confirmed.
+    public let compilerCrashConfirmation: CompilerCrashConfirmation?
 
-    public init(outcome: Outcome, durationSeconds: Double? = nil) {
+    public init(outcome: Outcome, durationSeconds: Double? = nil, compilerCrashConfirmation: CompilerCrashConfirmation? = nil) {
         self.outcome = outcome
         self.durationSeconds = durationSeconds
+        self.compilerCrashConfirmation = compilerCrashConfirmation
     }
 }
 
@@ -172,5 +176,18 @@ public struct MutationObservations: Codable, Sendable {
         self.test = test
         self.confirmations = confirmations
         self.infrastructureFailureDiagnosis = infrastructureFailureDiagnosis
+    }
+
+    /// Every test run observed for this mutation, primary first, then each
+    /// confirmation in the order it was gathered, each followed by its
+    /// baseline control run when it has one.
+    public var observedRuns: [TestRunResult] {
+        (test.map { [$0.run] } ?? []) + confirmations.flatMap { [$0.run] + ($0.baselineControl.map { [$0.run] } ?? []) }
+    }
+
+    /// The first observed run whose supervising process's post-SIGKILL
+    /// cleanup could not be verified, or `nil`.
+    public var firstUnverifiedCleanupRun: TestRunResult? {
+        observedRuns.first { !$0.cleanupVerified }
     }
 }

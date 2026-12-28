@@ -105,7 +105,8 @@ struct SchemataMutationRunnerTimeoutEvidenceTests {
         maxVerifiedTimeoutsPerChunk: Int = 3, evidenceArchive: EvidenceArchiveWriter? = nil
     ) async throws -> SchemataMutationRunner.Outcome {
         let runner = SchemataMutationRunner(
-            planID: "plan-1", workUnitID: "wu-1", programs: programs, points: pointsByID,
+            planID: evidenceArchive?.planID ?? "plan-1", workUnitID: evidenceArchive?.workUnitID ?? "wu-1",
+            programs: programs, points: pointsByID,
             originalSources: [relativePath: Data(source.utf8)],
             build: adapter, test: adapter,
             workspaces: try WorkspaceManager(
@@ -120,7 +121,7 @@ struct SchemataMutationRunnerTimeoutEvidenceTests {
     }
 
     private static func makeTempDir(prefix: String) -> URL {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(prefix)-\(UUID().uuidString)")
+        let url = TestTemp.root.appendingPathComponent("\(prefix)-\(UUID().uuidString)")
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         return url
     }

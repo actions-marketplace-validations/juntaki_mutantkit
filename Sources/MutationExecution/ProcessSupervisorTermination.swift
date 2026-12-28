@@ -1,4 +1,5 @@
 import Foundation
+import MutationModel
 
 // MARK: - Deterministic ownership close-out (F3)
 
@@ -9,29 +10,13 @@ import Foundation
 // resolves as ProcessSupervisor.<member> and shares its full context.
 
 extension ProcessSupervisor {
-    /// Times `ProcessTree.descendantIdentities(of:)`, accumulates whatever
-    /// it finds into `observed` (never replaces — see `detectRootExit`'s
-    /// own doc comment for why *continuous* accumulation across every poll,
-    /// not a single snapshot, is what makes ancestry-based ownership
-    /// survive `pid` exiting), and adapts `pollIntervalMicroseconds`
-    /// (doubling, capped at `maxPollIntervalMicroseconds`, relaxing back
-    /// toward the 1 ms baseline once polls are cheap again) so a poll that
-    /// meaningfully exceeds the current interval — a large process table
-    /// under real system load — backs this loop off gracefully instead of
-    /// hammering an already-slow `sysctl` at a fixed cadence regardless of
-    /// what that cadence now actually costs. Shared by `detectRootExit` and
-    /// `closeOutOwnedGroup`, the two places that poll descendants.
-    static func pollDescendants(
-        of pid: pid_t, observed: inout Set<ProcessTree.ProcessIdentity>, pollIntervalMicroseconds: inout useconds_t
-    ) {
-        let pollStarted = Date()
-        observed.formUnion(ProcessTree.descendantIdentities(of: pid))
-        let pollDurationMicroseconds = Date().timeIntervalSince(pollStarted) * 1_000_000
-        if pollDurationMicroseconds > Double(pollIntervalMicroseconds) {
-            pollIntervalMicroseconds = min(pollIntervalMicroseconds * 2, maxPollIntervalMicroseconds)
-        } else if pollIntervalMicroseconds > baselinePollIntervalMicroseconds {
-            pollIntervalMicroseconds = max(pollIntervalMicroseconds / 2, baselinePollIntervalMicroseconds)
-        }
+    /// The ordinary caller's `processTableReader`. Linux has no process table to read, so it gets one that is never called.
+    static let defaultProcessTableReader: ProcessTree.TableReader = {
+        #if canImport(Darwin)
+            ProcessTree.readProcessTable()
+        #else
+            nil
+        #endif
     }
 
     /// Non-reaping peek: `true` once `pid` has exited, without ever
@@ -52,11 +37,31 @@ extension ProcessSupervisor {
     /// pid peeked this way survives a 500-process rapid spawn/reap burst
     /// completely unreused, and only becomes reusable once a real,
     /// consuming `waitpid`/`waitid` call finally reaps it.
+    ///
+    /// `EINTR` is retried. Any other `waitid` failure (`ECHILD`: the child is
+    /// no longer ours to wait for) means the root is not running under our
+    /// ownership, so it reads as exited and the checked reap (`reap`) then
+    /// reports the unavailable status rather than this probe inventing one.
     static func hasExited(_ pid: pid_t) -> Bool {
-        var info = siginfo_t()
-        info.si_pid = 0
-        let rc = waitid(P_PID, id_t(pid), &info, WEXITED | WNOHANG | WNOWAIT)
-        return rc == 0 && info.si_pid == pid
+        while true {
+            var info = siginfo_t()
+            // Zeroed: with WNOHANG and nothing to report, `waitid` returns 0 and leaves the
+            // pid field untouched, which must read as "not exited".
+            let rc = waitid(P_PID, id_t(pid), &info, WEXITED | WNOHANG | WNOWAIT)
+            if rc == 0 { return Self.childPID(of: info) == pid }
+            if errno == EINTR { continue }
+            return true
+        }
+    }
+
+    /// The child pid a `waitid` call reported (0 when it reported nothing). Glibc exposes
+    /// `si_pid` only through the `_sifields` union.
+    static func childPID(of info: siginfo_t) -> pid_t {
+        #if canImport(Darwin)
+            info.si_pid
+        #else
+            info._sifields._sigchld.si_pid
+        #endif
     }
 
     /// `detectRootExit`'s own result — see that function's doc comment for
@@ -69,12 +74,14 @@ extension ProcessSupervisor {
         /// those fired while `pid` was still running.
         let rootExitedOnItsOwn: Bool
         let stalled: Bool
-        let observed: Set<ProcessTree.ProcessIdentity>
+        #if canImport(Darwin)
+            let observed: DescendantObservation
+        #endif
     }
 
-    /// Polls continuously for two things at once, neither ever consuming
-    /// `pid`'s zombie (see `hasExited`'s own doc comment): every descendant
-    /// `pid` has ever forked, and whether `pid` itself has exited.
+    /// Watches for two things at once, neither ever consuming `pid`'s zombie
+    /// (see `hasExited`'s own doc comment): every descendant `pid` has ever
+    /// forked, and whether `pid` itself has exited.
     ///
     /// **Why continuous descendant tracking, not a single snapshot.** The
     /// process group is the first defense but cannot be the only one:
@@ -86,56 +93,65 @@ extension ProcessSupervisor {
     /// loops forever, the helper survived with `PGID == PID` and
     /// `PPID == 1`, still burning half a core, and still holding the write
     /// end of our stdout pipe, so EOF never arrived and the supervisor
-    /// itself blocked forever draining it. A *second*, independent gap sits
-    /// beside that one: this same escape is reachable from a process that
-    /// exits *promptly* too (a crash, not only a hang) — a snapshot taken
-    /// only once, at the moment of a timeout, never fires at all on that
-    /// path, so a descendant left behind by an otherwise-ordinary, on-time
-    /// exit was previously never even looked for. Fixing that requires
-    /// knowing the tree *before* the root is gone, since ancestry is the
+    /// itself blocked forever draining it. The same escape is reachable
+    /// from a process that exits *promptly* too (a crash, not only a hang),
+    /// so the tree must be known *before* the root is gone: ancestry is the
     /// only proof a descendant is really ours, and it disappears the
     /// instant the root exits (reparented to launchd — confirmed directly,
     /// 5/5 trials with zero variance, by
     /// `ProcessSupervisorZeroBaseReviewFindingsTests
-    /// .reparentingToLaunchdIsAlreadyCompleteTheInstantRootExits`). **How
-    /// fast that window closes was measured directly, not assumed, and the
-    /// answer forced the polling interval below far tighter than the
-    /// original `waitpid` loop's own 10 ms:** a script that forks a
-    /// background child and then exits can complete that *entire* round
-    /// trip — including a fresh `python3` interpreter's own startup — in
-    /// under 10 ms often enough that 10 ms polling missed the descendant
-    /// roughly 9 times out of 10 in repeated real trials; even 5 ms polling
-    /// still missed it more often than not. 2 ms was the first interval
-    /// that caught it reliably (10/10), so this polls at 1 ms — one safety
-    /// margin below that measured threshold, not an arbitrarily
-    /// "tight-sounding" number. Accumulating every identity across every
-    /// poll (`pollDescendants` above) is what makes that ancestry proof
-    /// available *after* the root is already gone: `ProcessTree.reap(_:)`
-    /// re-verifies each one (PID *and* recorded start time, surviving PID
-    /// reuse) against the live table before ever signalling it. **The one
-    /// gap this cannot close** — confirmed structurally, not just
+    /// .reparentingToLaunchdIsAlreadyCompleteTheInstantRootExits`).
+    /// Accumulating every identity across every scan (`pollDescendants`) is
+    /// what makes that proof available *after* the root is gone:
+    /// `ProcessTree.reap(_:)` re-verifies each one (PID *and* recorded start
+    /// time, surviving PID reuse) against the live table before ever
+    /// signalling it.
+    ///
+    /// **When it scans (macOS).** A fork-then-parent-exit round trip
+    /// (including a fresh `python3`'s startup) measured under 10 ms, and
+    /// polling at 10 ms or 5 ms missed it most of the time, so the scan has
+    /// to follow a fork within about a millisecond. It used to get there by
+    /// reading the whole process table every 1 ms per supervised child,
+    /// idle or not. It now scans when `DescendantEvents` reports a fork in
+    /// the tree (and again right after registering anything new), never
+    /// sooner after the previous scan than that scan took (1 ms floor,
+    /// 50 ms cap, the old poll interval's bounds), and at least every
+    /// `descendantIdleScanSeconds` (50 ms, the old backed-off ceiling)
+    /// when nothing forks. The delay from a fork to the scan that can see
+    /// it is therefore bounded like polling's, and is usually shorter: the
+    /// scan starts when the fork happens rather than at the next tick. When the event source is
+    /// unavailable or a registration fails, it polls exactly as before.
+    ///
+    /// **The one gap this cannot close** — confirmed structurally, not just
     /// empirically, by F3's zero-base review — **is a descendant that
-    /// forks, escapes its own process group, and whose root exits within
-    /// the same observation window this loop's own polling frequency
-    /// cannot shrink to zero.** A `kqueue`/`EVFILT_PROC` bounded spike
-    /// (not committed here) confirmed `NOTE_TRACK`/`NOTE_CHILD` — the one
-    /// kernel primitive that could close this atomically — is `ENOTSUP` on
-    /// this Darwin kernel, and bare `NOTE_FORK` carries no child-pid
-    /// payload; within the macOS APIs an ordinary, unprivileged CLI can
-    /// use, no mechanism was found that removes this gap outright.
+    /// forks, escapes its own process group, and whose parent exits before
+    /// the next scan reads the table.** `NOTE_TRACK`/`NOTE_CHILD`, the one
+    /// kernel primitive that could close this atomically, is `ENOTSUP` on
+    /// Darwin, and `NOTE_FORK` carries no child pid; within the macOS APIs
+    /// an ordinary, unprivileged CLI can use, no mechanism was found that
+    /// removes this gap outright.
     /// `ProcessSupervisorZeroBaseReviewFindingsTests
     /// .groupEscapedDescendantIsUnrecoverableAfterZeroObservationWindow`
     /// pins this as a deterministic, timing-independent fact rather than a
-    /// probabilistic one. Resolving what `ProcessSupervisor`'s own
-    /// ownership contract should say about this case is open F3 design
-    /// work, not something this loop's polling frequency can paper over.
+    /// probabilistic one.
     static func detectRootExit(
         for pid: pid_t, policy: SupervisionPolicy, pollIntervalMicroseconds: inout useconds_t
     ) -> RootExitDetection {
         let stallDetection = policy.stallDetection
         let cancellationFlag = policy.cancellationFlag
         let deadline = Date().addingTimeInterval(policy.timeoutSeconds)
-        var observed: Set<ProcessTree.ProcessIdentity> = []
+        #if canImport(Darwin)
+            var observed = DescendantObservation()
+            let events = DescendantEvents(root: pid, cancellationFlag: cancellationFlag)
+            defer { events.close() }
+        #endif
+        func detection(rootExitedOnItsOwn: Bool, stalled: Bool) -> RootExitDetection {
+            #if canImport(Darwin)
+                RootExitDetection(rootExitedOnItsOwn: rootExitedOnItsOwn, stalled: stalled, observed: observed)
+            #else
+                RootExitDetection(rootExitedOnItsOwn: rootExitedOnItsOwn, stalled: stalled)
+            #endif
+        }
 
         // Tracks `stallDetection.progressFilePath`'s own
         // size — deliberately just a byte count, not any understanding of
@@ -172,7 +188,12 @@ extension ProcessSupervisor {
         }
 
         while true {
-            pollDescendants(of: pid, observed: &observed, pollIntervalMicroseconds: &pollIntervalMicroseconds)
+            // Linux needs no ancestry: every descendant is in the attempt's cgroup (`closeOutInCgroup`).
+            #if canImport(Darwin)
+                events.scanIfDue(
+                    of: pid, observed: &observed, policy: policy, pollIntervalMicroseconds: &pollIntervalMicroseconds
+                )
+            #endif
             if hasExited(pid) {
                 // An on-time, non-timeout exit — the path a single
                 // at-deadline snapshot could never reach at all. `pid`
@@ -180,7 +201,7 @@ extension ProcessSupervisor {
                 // comment) — `runBlocking` is responsible for the
                 // ownership close-out and deferred final reap that
                 // follow.
-                return RootExitDetection(rootExitedOnItsOwn: true, stalled: false, observed: observed)
+                return detection(rootExitedOnItsOwn: true, stalled: false)
             }
 
             // F3: cancellation is checked exactly like the absolute
@@ -189,92 +210,121 @@ extension ProcessSupervisor {
             // second, independently maintained teardown path.
             // `cancellationFlag` is set by `run(...)`'s own
             // `withTaskCancellationHandler`, from whatever thread
-            // requested cancellation — this poll loop is the only place
+            // requested cancellation — this loop is the only place
             // that ever observes it, since nothing in this blocking
             // implementation has a cooperative suspension point of its
-            // own.
-            if Date() >= deadline || cancellationFlag.isCancelled {
-                return RootExitDetection(rootExitedOnItsOwn: false, stalled: false, observed: observed)
+            // own (on macOS `cancel()` also wakes the `kevent` wait below).
+            let stopping = Date() >= deadline || cancellationFlag.isCancelled
+            let stalled = !stopping && isStalled()
+            if stopping || stalled {
+                #if canImport(Darwin)
+                    events.scanIfRequested(
+                        of: pid, observed: &observed, policy: policy, pollIntervalMicroseconds: &pollIntervalMicroseconds
+                    )
+                #endif
+                return detection(rootExitedOnItsOwn: false, stalled: stalled)
             }
-            if isStalled() {
-                return RootExitDetection(rootExitedOnItsOwn: false, stalled: true, observed: observed)
-            }
-            // 1 ms baseline, not the coarser granularity a build's own
-            // timeout would suggest is "plenty" — see this function's own
-            // doc comment for the measurements that ruled out every coarser
-            // fixed interval tried, and for why this adapts upward under load.
-            usleep(pollIntervalMicroseconds)
+            #if canImport(Darwin)
+                // A fork, the root's exit or a cancellation ends the wait early.
+                var timeout = deadline.timeIntervalSinceNow
+                if let stallDetection {
+                    timeout = min(timeout, stallDetection.checkIntervalSeconds - Date().timeIntervalSince(lastStallCheckAt))
+                }
+                events.waitForChange(
+                    atMostSeconds: timeout, policy: policy, pollIntervalMicroseconds: pollIntervalMicroseconds
+                )
+            #else
+                // 1 ms baseline: Linux only peeks at the root's exit here (no process-table read).
+                usleep(pollIntervalMicroseconds)
+            #endif
         }
     }
 
-    /// TERM -> bounded grace -> KILL if still alive, on the process group
-    /// `pid` leads plus every individually tracked `observed` identity.
-    ///
-    /// Safe to call regardless of whether `pid` has already exited (an
-    /// unreaped zombie — `detectRootExit` returned
-    /// `rootExitedOnItsOwn == true`) or is still running (a real
-    /// timeout/cancellation while it was still alive): the caller must not
-    /// have reaped `pid` yet either way (see `hasExited`'s own doc
-    /// comment) — every signal below happens strictly before the caller's
-    /// own final, consuming reap, so `pid` cannot have been recycled to an
-    /// unrelated process, let alone an unrelated process-group leader, by
-    /// the time any of them are sent.
-    ///
-    /// Unconditional, never shortcut to "nothing in `observed` looks
-    /// alive, skip the group signal": `kill(-pid, ...)` reaches every
-    /// process-group member by PGID alone, including a same-group
-    /// descendant continuous polling never individually observed — the
-    /// same real gap `ProcessSupervisorResidueTests
-    /// .promptExitReapsAChildInTheSameGroup`'s own fixture (a `tail -f
-    /// ... /dev/null` that never touches the supervised pipe) exists to
-    /// pin, and the reason this must never be reduced to "only signal
-    /// what `observed` already contains."
-    static func closeOutOwnedGroup(
-        pid: pid_t, observed: inout Set<ProcessTree.ProcessIdentity>, policy: SupervisionPolicy,
-        pollIntervalMicroseconds: inout useconds_t
-    ) {
-        // `ProcessTree.isRunning`, not `isAlive`: a descendant this process
-        // is not the real OS parent of (a grandchild, reparented to
-        // launchd once its own direct parent also exits) only ever gets
-        // reaped by launchd's own, unpredictably timed pass — `isAlive`
-        // reports a zombie as "alive" until that happens, which measurably
-        // kept this grace loop waiting out its *entire* configured period
-        // on every call, even for a descendant SIGTERM had already and
-        // successfully killed seconds earlier. See `ProcessTree.isRunning`'s
-        // own doc comment.
-        func allDead() -> Bool {
-            guard hasExited(pid) else { return false }
-            return !observed.contains { ProcessTree.isRunning($0) }
-        }
+    /// How the root ended, or why that cannot be known. Never a synthesized
+    /// exit: `unavailable` is reported as such and never read as success or
+    /// as a crash.
+    enum ProcessExitObservation: Equatable {
+        case exited(code: Int32)
+        case signaled(signal: Int32)
+        case unavailable(String)
 
-        // Politely first, to the group and to anything that left it —
-        // `signal(_:_:)` re-verifies provenance before this ever reaches a
-        // stale/reused PID, so a SIGTERM is exactly as safe to send here as
-        // the SIGKILL below.
-        kill(-pid, SIGTERM)
-        policy.lifecycleEventHook?(.groupSignal(pid: pid, signal: SIGTERM))
-        ProcessTree.signal(observed, SIGTERM)
-
-        if !allDead() {
-            let graceDeadline = Date().addingTimeInterval(policy.terminationGracePeriodSeconds)
-            while Date() < graceDeadline, !allDead() {
-                pollDescendants(of: pid, observed: &observed, pollIntervalMicroseconds: &pollIntervalMicroseconds)
-                if allDead() { break }
-                // F3 zero-base review Finding 3: a cancellation arriving
-                // mid-grace must not sit out the remainder of
-                // `terminationGracePeriodSeconds` when it is *this same
-                // escalation* already in flight — escalate to KILL
-                // immediately rather than waiting out a SIGTERM grace that
-                // cancellation itself has already decided not to honor.
-                if policy.cancellationFlag.isCancelled { break }
-                usleep(pollIntervalMicroseconds)
-            }
-            if !allDead() {
-                kill(-pid, SIGKILL)
-                policy.lifecycleEventHook?(.groupSignal(pid: pid, signal: SIGKILL))
-                ProcessTree.reap(observed)
+        /// The shell-style exit code (128 + signal for a signalled process);
+        /// `nil` when unavailable.
+        var shellExitCode: Int32? {
+            switch self {
+            case let .exited(code): code
+            case let .signaled(signal): 128 + signal
+            case .unavailable: nil
             }
         }
+    }
+
+    /// `waitpid(2)` as `reap` calls it; a test substitutes a fake to inject
+    /// `EINTR`, `ECHILD` and success.
+    typealias WaitPID = @Sendable (pid_t, UnsafeMutablePointer<Int32>, Int32) -> pid_t
+
+    /// The one checked, consuming reap. `EINTR` is retried; any other failure
+    /// (or a different pid) means the status was never observed.
+    static func reap(_ pid: pid_t, waitpid wait: WaitPID = { PlatformLibc.waitpid($0, $1, $2) }) -> ProcessExitObservation {
+        var status: Int32 = 0
+        while true {
+            let rc = wait(pid, &status, 0)
+            if rc == pid { break }
+            if rc < 0, errno == EINTR { continue }
+            let code = errno
+            let detail = rc < 0 ? " (\(String(cString: strerror(code))), errno \(code))" : ""
+            return .unavailable("waitpid(\(pid)) returned \(rc)\(detail)")
+        }
+        if status & 0x7F == 0 { return .exited(code: (status >> 8) & 0xFF) }
+        return .signaled(signal: status & 0x7F)
+    }
+
+    /// Reaps the root after close-out and returns how it ended.
+    ///
+    /// When close-out could not be verified because the root still had not
+    /// exited after SIGKILL, it may never exit (for example, stuck in an
+    /// uninterruptible sleep). A blocking `waitpid` here would then keep
+    /// the unverified result, and with it the run's abort, from ever
+    /// reaching the caller. So in that case the reap moves to a detached
+    /// thread and the exit is reported unavailable. Until that reap
+    /// completes the pid stays unreaped, so it still cannot be reused.
+    static func reapRoot(pid: pid_t, cleanup: CleanupVerification, policy: SupervisionPolicy) -> ProcessExitObservation {
+        let hook = policy.lifecycleEventHook
+        let wait = policy.waitpid
+        guard cleanup.verified || policy.rootExitProbe(pid) else {
+            Thread.detachNewThread {
+                if case .unavailable = reap(pid, waitpid: wait) { return }
+                hook?(.finalReap(pid: pid))
+            }
+            return .unavailable("root pid \(pid) had not exited after SIGKILL; its reap was handed to a detached thread")
+        }
+        let observation = reap(pid, waitpid: wait)
+        // Only a completed reap frees the pid; a failed one did not.
+        if case .unavailable = observation {} else { hook?(.finalReap(pid: pid)) }
+        return observation
+    }
+
+    /// Whether close-out proved containment. See `closeOutOwnedGroup`.
+    struct CleanupVerification {
+        let verified: Bool
+        let diagnosis: String?
+
+        static let verified = CleanupVerification(verified: true, diagnosis: nil)
+    }
+
+    /// How long the post-SIGKILL re-check waits for the kernel to finish
+    /// tearing down killed processes. SIGKILL cannot be caught, so a
+    /// healthy kill settles well inside this; the bound only exists so an
+    /// unreadable table cannot stall close-out.
+    static let postKillVerificationSeconds: Double = ToolBudgets.postKillVerificationSeconds
+
+    /// The re-check deadline scaled for a busy host (`LoadScaledBudget`): on an
+    /// oversubscribed machine the kernel finishes tearing down killed
+    /// processes, and the table reads themselves, later.
+    static func currentVerificationSeconds(
+        sampler: LoadScaledBudget.Sampler = LoadScaledBudget.systemSampler
+    ) -> Double {
+        LoadScaledBudget.current(base: postKillVerificationSeconds, sampler: sampler).seconds
     }
 
     /// Waits for `drainGroup`, bounded by `timeoutSeconds`, but polled in
@@ -288,7 +338,7 @@ extension ProcessSupervisor {
     static func waitForDrain(
         _ drainGroup: DispatchGroup, timeoutSeconds: Double, cancellationFlag: CancellationFlag
     ) -> DispatchTimeoutResult {
-        let sliceSeconds = 0.05
+        let sliceSeconds = ToolBudgets.postKillSliceSeconds
         let deadline = Date().addingTimeInterval(timeoutSeconds)
         while true {
             let remaining = deadline.timeIntervalSinceNow

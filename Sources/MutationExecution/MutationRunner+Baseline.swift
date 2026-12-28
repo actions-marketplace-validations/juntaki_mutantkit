@@ -8,6 +8,7 @@ extension MutationRunner {
     struct BaselineContext: Sendable {
         let record: BaselineRecord
         let productHash: String?
+        let productInventory: String?
         let timeouts: TimeoutController
         /// Lines the baseline suite executed. `nil` means coverage was not
         /// measured; an empty-but-present map means every line was unreached.
@@ -50,7 +51,8 @@ extension MutationRunner {
             )
         }
 
-        let attempt = await establishBaseline(in: sandbox.workspaceRoot, startedAt: started)
+        // Nothing else runs beside the baseline, so it gets every core, not a worker's share.
+        let attempt = await JobBudget.withConcurrency(1) { await establishBaseline(in: sandbox.workspaceRoot, startedAt: started) }
         // The control's products carry this sandbox's paths (`#filePath`), so
         // it lives as long as the control does.
         var control: BaselineControlSource?
@@ -82,11 +84,12 @@ extension MutationRunner {
         let testStarted = Date()
         let run: TestRunResult
         do {
-            run = try await test.runBaseline(
-                artifact,
-                in: sandbox,
-                timeoutSeconds: timeouts.baselineLimitSeconds
-            )
+            try RunContainmentMonitor.current?.throwIfAborted() // no baseline test after an unverified build
+            run = try await test.runBaseline(artifact, in: sandbox, timeoutSeconds: timeouts.baselineLimitSeconds)
+            RunContainmentMonitor.current?.observe(run)
+            // No coverage pass after a baseline that tripped the run-level
+            // abort; `run()` throws.
+            try RunContainmentMonitor.current?.throwIfAborted()
         } catch {
             await control?.teardown()
             return .failed(
@@ -124,10 +127,7 @@ extension MutationRunner {
             await control?.teardown()
             return .failed(
                 record: record,
-                diagnosis: """
-                The unmutated suite did not pass (\(run.status.rawValue)): \(run.diagnosis) Every \
-                mutant is measured against this run, so nothing can be concluded until it is green.
-                """
+                diagnosis: SharedBaselineEstablisher.suiteDidNotPassDiagnosis(run)
             )
         }
 
@@ -159,10 +159,10 @@ extension MutationRunner {
         // served from a cache.
         let measured = await BaselineCoverageMeasurement(
             configuration: configuration, cache: coverageCache, cacheKey: coverageCacheKey,
-            operationalIssues: operationalIssues
+            scope: plan.mutatedFiles, operationalIssues: operationalIssues
         ).measure(
             with: test, against: artifact, in: sandbox, projectRoot: projectRoot,
-            timeoutSeconds: timeouts.baselineLimitSeconds
+            timeoutSeconds: timeouts.baselineLimitSeconds, baselineTestDurations: run.testDurations
         )
         let perTestCoverage = measured.perTestCoverage
         let coverage = measured.coverage
@@ -187,7 +187,8 @@ extension MutationRunner {
         return .established(BaselineContext(
             record: recordWithProfiling,
             productHash: artifact.productHash,
-            timeouts: timeouts.recordingBaseline(durationSeconds: testDuration),
+            productInventory: artifact.productInventory,
+            timeouts: timeouts.recordingBaseline(durationSeconds: testDuration, of: run, execution: configuration.execution),
             coverage: coverage,
             perTestCoverage: perTestCoverage,
             control: control
@@ -213,8 +214,9 @@ extension MutationRunner {
             return .established(BaselineContext(
                 record: shared.record,
                 productHash: shared.record.buildProductHash,
-                timeouts: TimeoutController(settings: configuration.timeouts)
-                    .recordingBaseline(durationSeconds: shared.testDurationSeconds),
+                productInventory: shared.productInventory,
+                timeouts: TimeoutController(settings: configuration.timeouts, retiredNarrowedLimits: shared.retiredNarrowedLimits)
+                    .recordingBaseline(durationSeconds: shared.testDurationSeconds, testDurations: shared.testDurations),
                 coverage: shared.coverage,
                 perTestCoverage: shared.perTestCoverage,
                 control: shared.control
@@ -242,9 +244,14 @@ extension MutationRunner {
     /// under a `plannedMutationWithoutResult` for every mutation in the file. The
     /// baseline failed; nothing else was attempted, and the report says exactly
     /// that. `RunReport` withholds the score on its own once integrity fails.
-    func failClosedReport(startedAt: Date, baseline: BaselineRecord, diagnosis: String) -> RunReport {
-        RunReport(
+    func failClosedReport(startedAt: Date, baseline: BaselineRecord, diagnosis: String) async -> RunReport {
+        let issues = await operationalIssues.snapshot()
+        return RunReport(
             planID: plan.planID,
+            workUnitID: workUnitID,
+            resultWorkUnitIDs: [workUnitID],
+            configurationHash: plan.configurationHash,
+            executionImplementationVersion: ExecutionImplementationVersion.current,
             startedAt: startedAt,
             finishedAt: Date(),
             projectRoot: projectRoot.path,
@@ -263,7 +270,8 @@ extension MutationRunner {
                 explicitlySkipped: plan.skipped.count,
                 skippedByReason: SkipReasonCount.tally(plan.skipped),
                 violations: [IntegrityViolation(kind: .baselineMismatch, detail: diagnosis)]
-            )
+            ),
+            operationalIssues: issues
         )
     }
 

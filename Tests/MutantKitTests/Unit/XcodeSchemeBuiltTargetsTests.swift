@@ -7,11 +7,11 @@ import Testing
 @Suite("Xcode scheme built targets")
 struct XcodeSchemeBuiltTargetsTests {
     private func project(scheme name: String, blueprints: [String]) throws -> URL {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("scheme-\(UUID().uuidString).xcodeproj")
+        let root = TestTemp.root.appendingPathComponent("scheme-\(UUID().uuidString).xcodeproj")
         let schemes = root.appendingPathComponent("xcshareddata/xcschemes")
         try FileManager.default.createDirectory(at: schemes, withIntermediateDirectories: true)
         let references = blueprints.map { "<BuildableReference BlueprintName = \"\($0)\"></BuildableReference>" }.joined()
-        let xml = "<Scheme><BuildAction><BuildActionEntries><BuildActionEntry>\(references)</BuildActionEntry></BuildActionEntries></BuildAction></Scheme>"
+        let xml = "<Scheme><BuildAction><BuildActionEntries><BuildActionEntry buildForTesting = \"YES\">\(references)</BuildActionEntry></BuildActionEntries></BuildAction></Scheme>"
         try Data(xml.utf8).write(to: schemes.appendingPathComponent("\(name).xcscheme"))
         return root
     }
@@ -38,7 +38,9 @@ struct XcodeSchemeBuiltTargetsTests {
                 _ = try XcodeTargetResolver.schemeBuiltTargets(scheme: scheme, schemeContainers: [url], memberships: memberships)
             }
         }
-        // Present but naming nothing of this project (a workspace scheme for another member): nothing built here.
-        #expect(try XcodeTargetResolver.schemeBuiltTargets(scheme: "Other", schemeContainers: [url], memberships: memberships).isEmpty)
+        // Naming a target the project does not declare is a missing reference, not "nothing built".
+        #expect(throws: XcodeTargetResolver.ResolutionError.self) {
+            _ = try XcodeTargetResolver.schemeBuiltTargets(scheme: "Other", schemeContainers: [url], memberships: memberships)
+        }
     }
 }

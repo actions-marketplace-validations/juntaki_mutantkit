@@ -24,6 +24,9 @@ import MutationModel
 /// nothing about `xcodebuild`, `swift test`, or simulators.
 public struct MutationRunner: Sendable {
     let plan: MutationPlan
+    /// The work unit results, artifacts and the report are stamped with: the plan's own, except for a
+    /// hybrid run's isolated fallback, which runs a subset of its parent's work unit.
+    let workUnitID: String
     let configuration: Configuration
     let build: any BuildAdapter
     let test: any TestAdapter
@@ -35,13 +38,12 @@ public struct MutationRunner: Sendable {
     /// properties.
     let batchableTest: (any BatchTestable)?
     private let checkpoints: CheckpointStore?
-    private let artifactsRoot: URL?
     private let resultCache: MutationResultCache?
     private let resultCacheDigest: String?
     let priorityStore: TestPriorityStore?
     let monotonicNow: @Sendable () -> TimeInterval
     let operationalIssues = OperationalIssueLog()
-    private let progress: MutationModel.ProgressReporter?
+    let progress: MutationModel.ProgressReporter?
     /// See `RunStopRequest`: once requested, no new mutant is started.
     let stop: RunStopRequest?
 
@@ -181,17 +183,19 @@ public struct MutationRunner: Sendable {
         priorityStore: TestPriorityStore? = nil,
         progress: MutationModel.ProgressReporter? = nil,
         evidenceArchive: EvidenceArchiveWriter? = nil,
+        reportedWorkUnitID: String? = nil,
         preEstablishedBaseline: SharedBaselineEstablisher.Outcome? = nil,
         stop: RunStopRequest? = nil,
         monotonicNow: @escaping @Sendable () -> TimeInterval = { Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000 }
     ) {
         self.plan = plan
+        let stampedWorkUnitID = reportedWorkUnitID ?? plan.workUnitID
+        self.workUnitID = stampedWorkUnitID
         self.configuration = configuration
         self.build = build
         self.test = test
         batchableTest = testAdapterCapability((any BatchTestable).self, for: test)
         self.checkpoints = checkpoints
-        self.artifactsRoot = artifactsRoot
         self.resultCache = resultCache
         self.resultCacheDigest = resultCacheDigest
         self.priorityStore = priorityStore
@@ -214,13 +218,14 @@ public struct MutationRunner: Sendable {
             plan: plan,
             policy: policy,
             checkpoints: checkpoints,
-            artifactsRoot: artifactsRoot,
+            artifactStore: artifactsRoot.map { ResultArtifactStore(root: $0, planID: plan.planID, workUnitID: stampedWorkUnitID) },
             resultCache: resultCache,
             resultCacheDigest: resultCacheDigest,
             progress: progress,
             operationalIssues: operationalIssues,
             evidenceArchive: evidenceArchive,
-            stop: stop
+            stop: stop,
+            reportedWorkUnitID: stampedWorkUnitID
         )
         self.session = RunSession(
             projectRoot: projectRoot,
@@ -235,13 +240,32 @@ public struct MutationRunner: Sendable {
 
     // MARK: - Run
 
+    /// Runs inside a `RunContainmentMonitor` scope (reusing the hybrid
+    /// engine's when there is one). If any process's post-SIGKILL cleanup
+    /// cannot be verified, this throws `RunAbortedError` instead of
+    /// returning a report — including when the baseline exposed it, which
+    /// takes precedence over a fail-closed baseline report.
     public func run() async throws -> RunReport {
-        let startedAt = Date()
+        try await RunContainmentMonitor.withRunScope { monitor in
+            try await runWithinContainmentScope(monitor)
+        }
+    }
 
+    private func runWithinContainmentScope(_ monitor: RunContainmentMonitor) async throws -> RunReport {
+        let startedAt = Date()
+        monitor.discardOnAbort(checkpoints: checkpoints, resultCache: resultCache)
+
+        // The store's load issue exists from construction: drain it before the first abort check so
+        // a run that throws `RunAbortedError` (no report) still prints it. Later issues drain below.
+        await drainPriorityStoreIssues()
+        try monitor.throwIfAborted() // a trip before the engine started builds nothing
         let baseline: BaselineContext
-        switch await establishBaseline() {
+        let attempt = await establishBaseline()
+        try monitor.throwIfAborted()
+        switch attempt {
         case let .failed(record, diagnosis):
-            return failClosedReport(startedAt: startedAt, baseline: record, diagnosis: diagnosis)
+            await drainPriorityStoreIssues()
+            return await failClosedReport(startedAt: startedAt, baseline: record, diagnosis: diagnosis)
         case let .established(context):
             baseline = context
         }
@@ -249,6 +273,15 @@ public struct MutationRunner: Sendable {
         // An injected baseline's retained control products belong to its owner.
         let owned = preEstablishedBaseline == nil ? baseline.control : nil
         return try await BaselineControlSource.disposing(owned) { try await finishRun(startedAt: startedAt, baseline: baseline) }
+    }
+
+    /// Nothing more is published under this runner's token once confirmations have drained.
+    private func sealResultArtifacts() {
+        do {
+            try evidenceAssembler.artifactStore?.seal()
+        } catch {
+            StderrDiagnostics.warning("result artifacts could not be sealed, so retention keeps them: \(error)")
+        }
     }
 
     private func finishRun(startedAt: Date, baseline: BaselineContext) async throws -> RunReport {
@@ -271,7 +304,7 @@ public struct MutationRunner: Sendable {
             if let digest = resultCacheDigest,
                let cached = await resultCache?.load(
                    MutationResultCache.Key(mutationID: point.id, contextDigest: digest),
-                   point: point, planID: plan.planID, workUnitID: plan.workUnitID
+                   point: point, planID: plan.planID, workUnitID: workUnitID
                ) {
                 cacheHits.append(cached)
             } else {
@@ -289,16 +322,19 @@ public struct MutationRunner: Sendable {
         var evaluated: [MutationResult] = []
         var batchExecution: BatchExecutionSummary?
         do {
-            (evaluated, batchExecution) = try await evaluate(pending, baseline: baseline)
+            // Fewer mutants than workers (the isolated fallbacks of a hybrid run, a small plan) leave the idle
+            // workers' cores to the builds that do run.
+            let invocations = min(max(1, configuration.execution.resolvedWorkerCount()), pending.count)
+            (evaluated, batchExecution) = try await JobBudget.withConcurrency(invocations) {
+                try await evaluate(pending, baseline: baseline)
+            }
         } catch where stop?.isStopRequested == true {
-            // A forced stop cancelled the run mid-flight. What this run
-            // finished is exactly what its checkpoint holds, so rebuild from
-            // that rather than from results the thrown error discarded.
-            let persisted = ((try? await checkpoints?.loadAll(plan: plan)) ?? []).map { $0.markedAsCheckpointResume() }
-            let known = Set(resumed.map(\.id))
-            evaluated = persisted.filter { !known.contains($0.id) }
+            // A forced stop cancelled the run mid-flight. What this run finished is what its
+            // finalize calls collected, with or without a checkpoint store.
+            evaluated = await evidenceAssembler.finished.all()
         }
         await confirmationCoordinator.drainConfirmationPool()
+        sealResultArtifacts()
         // Results of mutants cut short by a forced stop are artifacts of the
         // termination (see `MutationEvidenceAssembler.finalize`), not verdicts.
         if let stop { evaluated.removeAll { stop.wasDiscarded($0.id) } }
@@ -332,8 +368,13 @@ public struct MutationRunner: Sendable {
             )
         }
 
+        await drainPriorityStoreIssues()
         return RunReport(
             planID: plan.planID,
+            workUnitID: workUnitID,
+            resultWorkUnitIDs: [workUnitID],
+            configurationHash: plan.configurationHash,
+            executionImplementationVersion: ExecutionImplementationVersion.current,
             startedAt: startedAt,
             finishedAt: Date(),
             projectRoot: projectRoot.path,
@@ -349,12 +390,16 @@ public struct MutationRunner: Sendable {
         )
     }
 
+    /// Whether `evaluate` routes through the batched test phase.
+    var batchingIsDispatched: Bool {
+        (configuration.execution.testBatchSize ?? 0) > 0 && batchableTest != nil
+    }
+
     /// Runs the pending mutations, at most `resolvedWorkerCount()` at a time.
     func evaluate(
         _ pending: [MutationPoint], baseline: BaselineContext
     ) async throws -> (results: [MutationResult], batchExecution: BatchExecutionSummary?) {
-        if let batchSize = configuration.execution.testBatchSize, batchSize > 0,
-           batchableTest != nil {
+        if batchingIsDispatched, let batchSize = configuration.execution.testBatchSize {
             if configuration.execution.incrementalBuild {
                 // Wave-based early kill (`testInWaves`, dispatched from
                 // `testAndFinish`) has no pipelined equivalent: it tests one

@@ -68,6 +68,7 @@ struct ProcessSupervisorBypassRegressionTests {
         // The raw `posix_spawn` implementation everything else in this
         // allow-list is supposed to route through instead of reimplementing.
         "MutationExecution/ProcessSupervisor.swift",
+        "MutationExecution/ProcessSupervisorLaunch.swift",
         // A tool target's own decoupled `posix_spawn` implementation for its
         // timed tool invocations. Listed explicitly (not just covered by the
         // whole-target exclusion) so it keeps showing up if that target is
@@ -389,7 +390,7 @@ struct ProcessSupervisorBypassRegressionTests {
     /// the production tree.
     private static func violations(inFixtureLine line: String) throws -> [Violation] {
         let fileManager = FileManager.default
-        let directory = fileManager.temporaryDirectory
+        let directory = TestTemp.root
             .appendingPathComponent("ProcessSupervisorBypassRegressionTests-\(UUID().uuidString)", isDirectory: true)
         try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? fileManager.removeItem(at: directory) }

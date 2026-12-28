@@ -48,7 +48,10 @@ struct ConfigurationSchemaParityTests {
         let tests = TestSettings(targets: ["t"], extraArguments: ["--x"], parallel: true)
         #expect(try encodedKeys(tests) == section("tests", in: schema))
 
-        let operators = OperatorSettings(profile: .default, disable: ["x"], enable: ["y"])
+        let operators = OperatorSettings(
+            profile: .default, disable: ["x"], enable: ["y"],
+            sideEffectCallRemoval: SideEffectCallRemovalSettings(excludeCalls: ["z"])
+        )
         #expect(try encodedKeys(operators) == section("operators", in: schema))
     }
 
@@ -64,7 +67,7 @@ struct ConfigurationSchemaParityTests {
             diffBase: "origin/main", measureCoverage: true, retestKilledMutants: true,
             confirmCrashKills: true, confirmTimedOutMutants: true, selectCoveringTests: true,
             incrementalBuild: true, earlyAbortSelectedTests: true, testBatchSize: 8,
-            coverageGranularity: .suite
+            coverageGranularity: .suite, coverageWorkers: 2
         )
         #expect(try encodedKeys(execution) == section("execution", in: schema))
 
@@ -118,6 +121,21 @@ struct ConfigurationSchemaParityTests {
         let embeddedCanonical = try JSONSerialization.data(withJSONObject: embeddedObject, options: [.sortedKeys])
 
         #expect(fileCanonical == embeddedCanonical)
+    }
+
+    @Test("The documented coverageWorkers default names the formula and the open-file cap")
+    func documentedCoverageWorkersDefault() throws {
+        let documented = try String(
+            contentsOf: Acceptance.packageRoot.appendingPathComponent("docs/configuration.md"), encoding: .utf8
+        )
+        for text in [documented, ConfigurationJSONSchema.document] {
+            #expect(text.contains("active processors"))
+            #expect(text.contains("open-file limit"))
+        }
+        #expect(!documented.contains("the default is 1"))
+        let unset = ExecutionSettings()
+        #expect(unset.resolvedCoverageWorkerCount(cores: 1) == 1)
+        #expect(unset.resolvedCoverageWorkerCount(cores: 64) == 8)
     }
 
     /// A schema whose root alone rejects unknown keys still lets an editor
@@ -233,7 +251,7 @@ struct ConfigurationSchemaParityTests {
         #expect(try encodedKeys(plain).contains("evidence") == false)
         var withArchive = plain
         withArchive.evidence = EvidenceSettings(archive: true)
-        #expect(plain.configurationHash == withArchive.configurationHash)
+        #expect(try plain.configurationHash == withArchive.configurationHash)
         #expect(plain.evidence == nil)
         #expect(try JSONDecoder().decode(Configuration.self, from: Data("{}".utf8)).evidence == nil)
         #expect(try JSONDecoder().decode(Configuration.self, from: Data(#"{"evidence":{}}"#.utf8)).evidence?.archive == false)

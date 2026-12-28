@@ -1,5 +1,6 @@
 import ArgumentParser
 import Foundation
+import MutationModel
 import MuterCompatibility
 import Yams
 
@@ -32,8 +33,25 @@ struct MigrateCommand: AsyncParsableCommand {
     var force = false
 
     func run() async throws {
-        let source = URL(fileURLWithPath: fromMuter)
-        let result = try MuterConfigImporter().importConfiguration(from: source)
+        try OptionRules.enforce(
+            OptionRules.ignored(
+                "--output", wasGiven: output != nil, noEffectBecause: dryRun, reason: "with --dry-run (nothing is written)",
+                remedy: "Drop --dry-run to write the file, or drop --output."
+            ),
+            OptionRules.ignored(
+                "--force", wasGiven: force, noEffectBecause: dryRun, reason: "with --dry-run (nothing is written)",
+                remedy: "Drop --dry-run to write the file, or drop --force."
+            )
+        )
+        let data = try MutantKitExit.onFailure {
+            try UserFile.data(
+                at: fromMuter, role: "Muter configuration",
+                remedy: "Pass --from-muter <path to a muter.conf.yml>."
+            )
+        }
+        let result = try MuterConfigImporter().importConfiguration(
+            from: data, sourceName: URL(fileURLWithPath: fromMuter).lastPathComponent
+        )
 
         print(result.report.rendered())
 
@@ -53,7 +71,7 @@ struct MigrateCommand: AsyncParsableCommand {
             // separate this message from the importer's report printed to
             // stdout above, which no longer matters once this line moves to
             // a different stream entirely.
-            FileHandle.standardError.write(Data("\(destination.path) already exists. Pass --force to overwrite it.\n".utf8))
+            StderrDiagnostics.note("\(destination.path) already exists. Pass --force to overwrite it.")
             throw ExitCode(MutantKitExit.operationalError)
         }
 

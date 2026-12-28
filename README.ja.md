@@ -23,7 +23,7 @@ MutantKitはコードに小さな変更（mutant）を加え、それをテス�
 
 * macOS 14以降
 * Apple Silicon Mac
-* Swift 6.0以降
+* Swift 6.2以降
 * SwiftPMプロジェクト、またはXcode project / workspace
 * 実行可能なテスト
 
@@ -118,7 +118,7 @@ codex
 integrityを確認した上でsurvivorを分析して。
 ```
 
-Claude CodeとCodexのpluginは、どちらも同じ`skills/mutantkit/SKILL.md`を参照します。
+Claude CodeとCodexのpluginは、どちらも同じ`plugins/mutantkit/skills/mutantkit/SKILL.md`を参照します。
 
 より詳しいagent連携やmanual setupについては[docs/agents.md](docs/agents.md)を参照してください。
 
@@ -157,7 +157,7 @@ MutantKitは、mutationの適用と実行を検証します。確認できない
 * coverageを使い、実際に実行されたmutationと未到達のmutationを区別
 * evidenceを整合できない結果は通常のscoreへ含めない
 
-現在の最新リリースは `v1.3.2` です。SwiftPMとXcode project / workspace、isolatedとschemata実行、CI gating、coverage-based test selection、caching、sharding、resumable runsに対応しています。既定で有効なoperatorは6種類で、残りは検証が進み次第、順次追加していく方針です。詳しくは[Operators](docs/operators.md)と後述の「対応状況」を参照してください。
+現在の最新リリースは `v1.4.0` です。SwiftPMとXcode project / workspace、isolatedとschemata実行、CI gating、coverage-based test selection、caching、sharding、resumable runsに対応しています。既定で有効なoperatorは6種類で、残りは検証が進み次第、順次追加していく方針です。詳しくは[Operators](docs/operators.md)と後述の「対応状況」を参照してください。
 
 ## 結果の見方
 
@@ -229,7 +229,7 @@ tar xzf mutantkit-macos-arm64.tar.gz
 
 ### ソースからビルドする
 
-Swift 6.0以降が必要です。
+Swift 6.2以降が必要です。
 
 ```bash
 git clone https://github.com/juntaki/mutantkit.git
@@ -304,7 +304,7 @@ Quick Startのpluginを利用すると、agentにMutantKitの操作と結果解�
 skillは次のファイルをsingle source of truthとして、Claude Code / Codex双方から利用します。
 
 ```text
-skills/mutantkit/SKILL.md
+plugins/mutantkit/skills/mutantkit/SKILL.md
 ```
 
 agent向けには、単に`run`を実行するだけではなく、

@@ -70,7 +70,7 @@ struct SchemataMutationRunnerTestSelectionTests {
     }
 
     private static func makeTempDir(prefix: String) -> URL {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(prefix)-\(UUID().uuidString)")
+        let url = TestTemp.root.appendingPathComponent("\(prefix)-\(UUID().uuidString)")
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         return url
     }
@@ -125,6 +125,30 @@ struct SchemataMutationRunnerTestSelectionTests {
 
         #expect(outcome.results.count == 1)
         #expect(adapter.selectedTestsSeen == [[Self.addTest]])
+    }
+
+    @Test("A surviving narrowed token run records the tests it ran, so a survivor report names them instead of `unknown`")
+    func survivorEvidenceNamesTheNarrowedTests() async throws {
+        let (outcome, _) = try await run(
+            selectCoveringTests: true, attribution: .some([Self.addTest]), behaviors: [.passed(includeHit: true)]
+        )
+
+        let result = try #require(outcome.results.first)
+        #expect(result.outcome == .survived)
+        let attempt = try #require(result.evidence?.testAttempts.first)
+        #expect(attempt.selectedTests == [Self.addTest.onlyTestingArgument])
+        #expect(attempt.status == "passed")
+    }
+
+    @Test("A surviving unrestricted token run records an explicit full-suite attempt")
+    func survivorEvidenceRecordsFullSuiteWhenUnrestricted() async throws {
+        let (outcome, _) = try await run(
+            selectCoveringTests: true, attribution: .some(nil), behaviors: [.passed(includeHit: true)]
+        )
+
+        let result = try #require(outcome.results.first)
+        let attempt = try #require(result.evidence?.testAttempts.first)
+        #expect(attempt.selectedTests == nil)
     }
 
     @Test("selectCoveringTests on, attribution unknown for this exact site: falls back to the unrestricted run, not an empty one")

@@ -34,6 +34,16 @@ public actor CoverageProfileCache {
             self.contextDigest = contextDigest
         }
 
+        /// The key of a measurement restricted to `scope` (see `TestSelecting.measurePerTestCoverage`).
+        /// A scoped map answers only for its own files, and this cache is otherwise shared by plans
+        /// that mutate different files, so the scope is part of what an entry is for. `nil` is the
+        /// unscoped key.
+        public func scoped(to scope: Set<String>?) -> Key {
+            guard let scope else { return self }
+            let files = ContentHash.shortDigest(of: scope.sorted().joined(separator: "\n"), length: 32)
+            return Key(contextDigest: "\(contextDigest)|coverage-scope:\(files)")
+        }
+
         fileprivate var storageName: String {
             ContentHash.shortDigest(of: contextDigest, length: 32) + ".json"
         }
@@ -78,6 +88,30 @@ public actor CoverageProfileCache {
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         guard let data = try? encoder.encode(record) else { return }
         try? data.write(to: root.appendingPathComponent(key.storageName), options: .atomic)
+    }
+
+    /// `store`, unless the run has aborted on an unverified cleanup.
+    /// Attribution measured while a stray process may have been alive can
+    /// miss covering tests, and a narrower selection is the false-survivor
+    /// direction, so it must never reach the next run. The entry is also
+    /// removed if the run aborts after this store (see
+    /// `RunContainmentMonitor.onAbort`).
+    public func storeUnlessRunAborted(_ coverage: PerTestCoverageMap, for key: Key) {
+        let monitor = RunContainmentMonitor.current
+        guard monitor?.isAborted != true else { return }
+        store(coverage, for: key)
+        monitor?.onAbort { await self.remove(key) }
+    }
+
+    /// Removes one entry, warning when it exists but cannot be removed.
+    public func remove(_ key: Key) {
+        let url = root.appendingPathComponent(key.storageName)
+        guard fileManager.fileExists(atPath: url.path) else { return }
+        do {
+            try fileManager.removeItem(at: url)
+        } catch {
+            StderrDiagnostics.warning("could not discard a coverage-cache entry from an aborted run at \(url.path): \(error)")
+        }
     }
 
     /// Removes every cached entry. Used by `mutantkit run --no-cache`-style

@@ -69,9 +69,13 @@ struct SchemataMutationRunnerRecoveryRebuildFailureTests {
                 loweredSources: [SchemataSourceFile(relativePath: relativePath, contents: source)],
                 entries: entries
             )
+            // A real file in the project: sandboxes are cloned from the manager's
+            // staging copy of it, which the recreation-failure case then removes.
+            let projectRoot = makeTempDir(prefix: "mutantkit-recovery-project")
+            try Data(source.utf8).write(to: projectRoot.appendingPathComponent(relativePath))
             return ChunkFixture(
                 source: source, relativePath: relativePath, sortedPoints: sortedPoints, program: program,
-                pointsByID: pointsByID, projectRoot: makeTempDir(prefix: "mutantkit-recovery-project"),
+                pointsByID: pointsByID, projectRoot: projectRoot,
                 scratchRoot: makeTempDir(prefix: "mutantkit-recovery-scratch")
             )
         }
@@ -91,7 +95,7 @@ struct SchemataMutationRunnerRecoveryRebuildFailureTests {
     }
 
     private static func makeTempDir(prefix: String) -> URL {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(prefix)-\(UUID().uuidString)")
+        let url = TestTemp.root.appendingPathComponent("\(prefix)-\(UUID().uuidString)")
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         return url
     }
@@ -141,13 +145,18 @@ struct SchemataMutationRunnerRecoveryRebuildFailureTests {
         let adapter = FakeSchemataAdapter()
         scriptEntry0TimesOut(fixture, adapter: adapter)
 
-        // Deletes the real WorkspaceManager's projectRoot the moment entry
-        // 0's primary run executes — by the time Trigger 1's rebuild calls
-        // `createSandbox` again, `populate` can no longer read it, so
-        // `createSandbox` itself throws (WorkspaceManager.swift:146, an
-        // uncaught `populate` error propagating out of `createSandbox`).
-        adapter.beforeNextRun[fixture.token(at: 0)] = { [projectRoot = fixture.projectRoot] in
-            try? FileManager.default.removeItem(at: projectRoot)
+        // Deletes the manager's verified staging copy of the project the moment
+        // entry 0's primary run executes. Every sandbox after the first clones
+        // from that staging (not from the live projectRoot), so by the time
+        // Trigger 1's rebuild calls `createSandbox` again, `populate` can no
+        // longer read its source and `createSandbox` itself throws.
+        adapter.beforeNextRun[fixture.token(at: 0)] = { [scratchRoot = fixture.scratchRoot] in
+            let entries = (try? FileManager.default.contentsOfDirectory(
+                at: scratchRoot, includingPropertiesForKeys: nil
+            )) ?? []
+            for entry in entries where entry.lastPathComponent.hasPrefix(".input-closure-") {
+                try? FileManager.default.removeItem(at: entry)
+            }
         }
 
         let result = try await run(fixture, adapter: adapter)
@@ -159,6 +168,64 @@ struct SchemataMutationRunnerRecoveryRebuildFailureTests {
         #expect(try outcome(for: fixture.sortedPoints[0].id, in: result).outcome == .infrastructureFailure)
         #expect(try outcome(for: fixture.sortedPoints[1].id, in: result).outcome == .infrastructureFailure)
         #expect(result.sharedChunkBuildFailureEvents.isEmpty, "only a typed BuildFailure reports an observability event")
+    }
+
+    // MARK: - Sub-case 1b: destroying the timed-out sandbox itself fails
+
+    /// The rebuild must start from a destroyed-then-fresh
+    /// sandbox. `createSandbox` reuses the same deterministic directory for
+    /// the same chunk ID and never empties it, so if destruction fails the
+    /// timed-out process's residue would still be there. Destruction
+    /// failure must therefore fail closed exactly like recreation failure:
+    /// no rebuild, no further execution, every protected entry
+    /// `.infrastructureFailure`.
+    @Test("A recovery rebuild whose timed-out sandbox cannot be destroyed never rebuilds and fails every protected entry closed")
+    func sandboxDestructionFailureRoutesToInfrastructureFailureWithoutRebuild() async throws {
+        let fixture = try ChunkFixture.make()
+        let adapter = FakeSchemataAdapter()
+        scriptEntry0TimesOut(fixture, adapter: adapter)
+
+        // Plant residue the "timed-out process" left behind inside a
+        // directory `removeItem` cannot empty, so `destroySandbox` throws
+        // while leaving the sandbox directory in place.
+        let lockedDirectories = LockedDirectories()
+        adapter.beforeNextRun[fixture.token(at: 0)] = { [scratchRoot = fixture.scratchRoot] in
+            let sandboxes = (try? FileManager.default.contentsOfDirectory(
+                at: scratchRoot, includingPropertiesForKeys: nil
+            )) ?? []
+            for sandbox in sandboxes where sandbox.lastPathComponent.hasPrefix("sbx_") && sandbox.pathExtension.isEmpty {
+                let residue = sandbox.appendingPathComponent("timed-out-residue", isDirectory: true)
+                try? FileManager.default.createDirectory(at: residue, withIntermediateDirectories: true)
+                FileManager.default.createFile(atPath: residue.appendingPathComponent("stale").path, contents: Data())
+                try? FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: residue.path)
+                lockedDirectories.append(residue)
+            }
+        }
+        defer { lockedDirectories.unlockAll() }
+
+        let result = try await run(fixture, adapter: adapter)
+
+        #expect(!lockedDirectories.isEmpty, "the fixture must actually have planted undeletable residue")
+        #expect(adapter.buildCallCount == 1, "no recovery rebuild may run inside a sandbox whose destruction failed")
+        #expect(result.isolatedFallbacks.isEmpty)
+        #expect(result.results.count == 2)
+        #expect(try outcome(for: fixture.sortedPoints[0].id, in: result).outcome == .infrastructureFailure)
+        #expect(try outcome(for: fixture.sortedPoints[1].id, in: result).outcome == .infrastructureFailure)
+    }
+
+    private final class LockedDirectories: @unchecked Sendable {
+        private let lock = NSLock()
+        private var urls: [URL] = []
+
+        var isEmpty: Bool { lock.withLock { urls.isEmpty } }
+
+        func append(_ url: URL) { lock.withLock { urls.append(url) } }
+
+        func unlockAll() {
+            for url in lock.withLock({ urls }) {
+                try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+            }
+        }
     }
 
     // MARK: - Sub-case 2: untyped build error during the rebuild

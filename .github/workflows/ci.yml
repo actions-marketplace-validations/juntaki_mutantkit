@@ -22,20 +22,19 @@ jobs:
   #
   # `swiftlint lint --strict` has no baseline: every violation fails the build.
   #
-  # SwiftLint is pinned to an exact version rather than `brew install`'s
-  # floating latest, because rule behavior differs between versions and an
-  # unpinned upgrade could change what is reported. Bump SWIFTLINT_VERSION as
-  # one deliberate change.
+  # Tool versions come from Scripts/tool-versions.env and are installed by
+  # Scripts/install-tools.sh (exact sha256-verified release artifacts, the
+  # same procedure local preflight uses), because rule behavior differs
+  # between versions and an unpinned upgrade could change what is reported.
+  # Bump a version there as one deliberate change.
   lint:
     name: Lint & format check
     runs-on: xcode-27
     # Generous relative to observed reality (~20-25s on this exact job) —
-    # bounds a hang (a stuck `brew install`/download, say) rather than
+    # bounds a hang (a stuck download, say) rather than
     # tuning for the common case. See the `unit` job's own comment for
     # why every job here now has an explicit ceiling.
     timeout-minutes: 10
-    env:
-      SWIFTLINT_VERSION: "0.63.2"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # v0.8: pins the exact CI reference toolchain (docs/apple-support-matrix.md
@@ -75,25 +74,18 @@ jobs:
             echo "::error::Swift 6+ required, found '${swift_major:-unknown}'. See docs/apple-support-matrix.md."
             exit 1
           fi
-      - name: Install SwiftFormat
-        run: brew install swiftformat
-      - name: Install pinned SwiftLint
-        run: |
-          curl -fsSL -o portable_swiftlint.zip \
-            "https://github.com/realm/SwiftLint/releases/download/${SWIFTLINT_VERSION}/portable_swiftlint.zip"
-          unzip -o portable_swiftlint.zip swiftlint
-          chmod +x swiftlint
-          sudo mv swiftlint /usr/local/bin/swiftlint
-          rm portable_swiftlint.zip
-          installed_version="$(swiftlint version)"
-          if [ "$installed_version" != "$SWIFTLINT_VERSION" ]; then
-            echo "::error::Installed SwiftLint $installed_version does not match pinned SWIFTLINT_VERSION $SWIFTLINT_VERSION"
-            exit 1
-          fi
+      - name: Install pinned SwiftLint and SwiftFormat
+        run: sudo Scripts/install-tools.sh --prefix /usr/local swiftlint swiftformat
       - name: SwiftLint
         run: swiftlint lint --strict --config .swiftlint.yml Sources Tests
       - name: SwiftFormat (check only)
         run: swiftformat --lint --config .swiftformat .
+      # Release-path verifier regression guard: release.yml only runs on a tag,
+      # so a broken Scripts/verify-release-package.sh would otherwise surface at
+      # release time. The selftest needs macOS clang/libtool/lipo (hence this
+      # job rather than the ubuntu `matrix` job) and takes seconds.
+      - name: verify-release-package selftest
+        run: Scripts/verify-release-package-selftest.sh
 
   # Cognitive-complexity gate. SwiftLint caps `cyclomatic_complexity`
   # (error: 25, see .swiftlint.yml) but ships no cognitive-complexity rule
@@ -125,18 +117,12 @@ jobs:
     name: Complexity gate (swift-complexity)
     runs-on: xcode-27
     # Generous relative to observed reality (a few seconds of analysis over
-    # the whole tree) — bounds a stuck `brew install`, not the analysis.
+    # the whole tree) — bounds a stuck download, not the analysis.
     timeout-minutes: 10
-    env:
-      # Pinned for the same reason this workflow pins SWIFTLINT_VERSION
-      # above: this tool decides what the gate *means*, and an unannounced
-      # upstream change to how cognitive complexity is counted would move
-      # the bar in either direction without a single line of this repo
-      # changing. `brew install` always fetches the tap's latest, so the
-      # version is asserted after installing rather than pinned at install
-      # time — an upstream release then surfaces as an explicit, reviewable
-      # CI failure instead of a quietly different verdict.
-      SWIFT_COMPLEXITY_VERSION: "1.6.0"
+    # The tool version is pinned in Scripts/tool-versions.env: this tool
+    # decides what the gate *means*, and an unannounced upstream change to
+    # how cognitive complexity is counted would move the bar in either
+    # direction without a single line of this repo changing.
     steps:
       - name: Select pinned Xcode (27.0)
         run: sudo xcode-select -s /Applications/Xcode_27.0.app
@@ -150,15 +136,7 @@ jobs:
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install pinned swift-complexity
-        shell: bash
-        run: |
-          set -euo pipefail
-          brew install fummicc1/tap/swift-complexity
-          installed_version="$(swift-complexity --version)"
-          if [ "$installed_version" != "$SWIFT_COMPLEXITY_VERSION" ]; then
-            echo "::error::Installed swift-complexity $installed_version does not match pinned SWIFT_COMPLEXITY_VERSION $SWIFT_COMPLEXITY_VERSION. Re-run the gate locally against the new version, confirm the reported metrics did not move, then bump this pin."
-            exit 1
-          fi
+        run: sudo Scripts/install-tools.sh --prefix /usr/local swift-complexity
       - name: Complexity gate
         shell: bash
         run: swift-complexity Sources Tests --recursive --threshold 25 --report-suppressions
@@ -187,25 +165,12 @@ jobs:
     name: Unused imports (swiftlint analyze)
     runs-on: xcode-27
     timeout-minutes: 20
-    env:
-      SWIFTLINT_VERSION: "0.63.2"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Select pinned Xcode (27.0)
         run: sudo xcode-select -s /Applications/Xcode_27.0.app
       - name: Install pinned SwiftLint
-        run: |
-          curl -fsSL -o portable_swiftlint.zip \
-            "https://github.com/realm/SwiftLint/releases/download/${SWIFTLINT_VERSION}/portable_swiftlint.zip"
-          unzip -o portable_swiftlint.zip swiftlint
-          chmod +x swiftlint
-          sudo mv swiftlint /usr/local/bin/swiftlint
-          rm portable_swiftlint.zip
-          installed_version="$(swiftlint version)"
-          if [ "$installed_version" != "$SWIFTLINT_VERSION" ]; then
-            echo "::error::Installed SwiftLint $installed_version does not match pinned SWIFTLINT_VERSION $SWIFTLINT_VERSION"
-            exit 1
-          fi
+        run: sudo Scripts/install-tools.sh --prefix /usr/local swiftlint
       - name: Clean build for analyzer
         shell: bash
         run: |
@@ -367,7 +332,7 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p samples
-          swift test --enable-code-coverage --skip-build > test.log 2>&1 &
+          swift test --enable-code-coverage --skip-build --xunit-output unit.xml > test.log 2>&1 &
           test_pid=$!
           echo "swift test started, pid=$test_pid"
           last_lines=0
@@ -450,7 +415,7 @@ jobs:
           # errexit was off here. It is not, and never was — GitHub supplies
           # it. The idiom was right; the reason given for it was wrong, and
           # the `wait` above was written on that wrong reason.)
-          Scripts/assert-tests-ran.sh test.log "unit (all suites)" || exit_code=1
+          Scripts/assert-tests-ran.sh unit.xml "unit (all suites)" || exit_code=1
           exit $exit_code
       # Preserve this job's raw profile for the one coverage aggregation job
       # below. `always()` retains partial diagnostic value after a test
@@ -526,6 +491,40 @@ jobs:
               await github.rest.issues.createComment({ owner, repo, issue_number, body });
             }
 
+  # The one place the acceptance matrix is defined is Scripts/ci-fixtures.json.
+  # This job turns it into the `include` lists of `acceptance` (every fixture)
+  # and `acceptance-xcode-26` (the fixtures flagged `xcode26`), so neither job
+  # carries a hand-maintained copy that could drift from the file. If this job
+  # fails the matrix jobs are skipped, and merge-gate fails on the skip.
+  matrix:
+    name: Acceptance matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      acceptance: ${{ steps.derive.outputs.acceptance }}
+      acceptance-xcode-26: ${{ steps.derive.outputs.acceptance-xcode-26 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The helper every test job relies on to prove its suites ran: a broken
+      # one would turn zero executed tests green, so it is checked first.
+      - name: assert-tests-ran selftest
+        run: Scripts/assert-tests-ran-selftest.sh
+      - id: derive
+        shell: bash
+        run: |
+          set -euo pipefail
+          keys='{fixture, filter, simulator, timeoutMinutes: (.timeoutMinutes // 30)}'
+          keys+=' + (if .wave then {wave} else {} end) + (if .schemataRuntime then {schemataRuntime} else {} end)'
+          keys+=' + (if .serial then {serial} else {} end)'
+          all="$(jq -c ".fixtures | map($keys)" Scripts/ci-fixtures.json)"
+          xcode26="$(jq -c ".fixtures | map(select(.xcode26 == true) | $keys)" Scripts/ci-fixtures.json)"
+          for matrix in "$all" "$xcode26"; do
+            [ "$(jq 'length' <<<"$matrix")" -gt 0 ] || { echo "::error::derived an empty acceptance matrix"; exit 1; }
+          done
+          echo "acceptance=$all" >> "$GITHUB_OUTPUT"
+          echo "acceptance-xcode-26=$xcode26" >> "$GITHUB_OUTPUT"
+          jq -r '.[] | "\(.fixture)\t\(.filter)"' <<<"$all"
+
   # The suites that build and mutate real projects. Slow, and the only thing that
   # proves the tool works rather than merely compiles: every wiring bug this
   # project has had — a sandbox handed the wrong excludes, xcodebuild pointed at
@@ -533,188 +532,19 @@ jobs:
   # invisible to the unit tests and produced a confident, wrong score.
   acceptance:
     name: Acceptance (${{ matrix.fixture }})
+    needs: matrix
     runs-on: xcode-27
     # Generous: real xcodebuild/simulator work, legitimately slower than
     # `unit`'s own plain unit suite — but still bounded, per the same
     # "nothing runs unbounded" reasoning as `unit`'s own ceiling above.
-    timeout-minutes: 30
+    # Per fixture (`timeoutMinutes` in ci-fixtures.json, default 30): the
+    # long simulator fixtures have no headroom at 30 on a loaded runner.
+    timeout-minutes: ${{ matrix.timeoutMinutes }}
     strategy:
       # Never cancel siblings: which fixtures fail together is a diagnosis.
       fail-fast: false
       matrix:
-        include:
-          - fixture: swift-package
-            filter: SwiftPackageMacOSAcceptanceTests|SwiftPackageMacOSProjectPathAcceptanceTests
-            simulator: "0"
-          - fixture: swift-package-coverage
-            filter: SwiftPackageMacOSCoverageAcceptanceTests
-            simulator: "0"
-          - fixture: shard-merge
-            filter: ShardMergeAcceptanceTests
-            simulator: "0"
-          # Restored: `Scripts/ci-fixtures.json` defines 18 fixtures and this
-          # matrix listed 17. The missing one was the quick-start path — the
-          # first thing a new user runs, and the only fixture never exercised
-          # publicly since P13.
-          #
-          # Kept in `ci-fixtures.json`'s own order so the two lists can be
-          # compared by eye. That there are two lists at all is the real
-          # defect: `Scripts/ci-fixtures.json`'s own header states that both
-          # `Scripts/ci-route.sh` and this workflow's full-matrix fallback are
-          # supposed to read that one file "rather than two independently-
-          # maintained copies that can silently drift apart". This hardcoded
-          # copy exists only because the job that derived the matrix from the
-          # JSON is not currently wired up here. Re-deriving it is deliberately
-          # deferred — enabling a new CI control plane immediately before a
-          # release is the wrong trade — and until that lands, the two lists
-          # are held in step by a pre-publish check rather than by hope.
-          - fixture: golden-path-onboarding
-            filter: GoldenPathOnboardingAcceptanceTests
-            simulator: "0"
-          - fixture: swift-package-ios
-            filter: SwiftPackageIOSAcceptanceTests
-            simulator: "1"
-          # Split from a single `xcode-project` entry (2026-09-12): its
-          # `XcodeProjectAcceptanceTests` filter used to be a substring of
-          # `SchemataSupportedMatrixXcodeProjectAcceptanceTests`'s own name,
-          # so the two, quite different, suites always ran together as one
-          # job -- an ordinary isolated-mutation suite (including the real
-          # "did this actually mutate the sandbox, not the original
-          # `.xcodeproj`" activation-evidence checks) alongside a much
-          # heavier one that installs xcodegen, builds a release schemata
-          # runtime, and drives a real iOS Simulator to verify the
-          # "Xcode project + iOS Simulator + schemata = Supported" contract
-          # end to end (STARTUP/HIT pairing, Mach-O image UUID matching the
-          # build receipt). Real CI evidence showed the combined job
-          # failing under extreme resource pressure in three different
-          # shapes across three attempts on the same commit (a scheme-
-          # visibility flake, a baseline-mismatch, and a full 30-minute
-          # timeout) -- diagnosing any one of those requires knowing which
-          # of the two very different suites was actually running, which a
-          # single job's log conflates. The schemata suite was renamed to
-          # `SchemataMatrixIOSSimulatorAcceptanceTests` (no longer a
-          # superstring of the other suite's name) rather than switching
-          # this filter to an anchored regex, so each fixture's `filter`
-          # stays a plain, unambiguous suite name --
-          # `Tests/MutantKitTests/Unit/CIAcceptanceMatrixClassificationTests.swift`
-          # enforces that every filter here names a real, existing suite.
-          - fixture: xcode-project-isolated
-            filter: XcodeProjectAcceptanceTests
-            simulator: "1"
-          - fixture: xcode-project-schemata
-            filter: SchemataMatrixIOSSimulatorAcceptanceTests
-            simulator: "1"
-          - fixture: xcode-workspace
-            filter: XcodeWorkspaceAcceptanceTests
-            simulator: "1"
-          - fixture: xcode-app-debug-dylib
-            filter: XcodeAppDebugDylibAcceptanceTests
-            simulator: "1"
-          - fixture: xcode-unlinked-source
-            filter: XcodeUnlinkedSourceAcceptanceTests
-            simulator: "1"
-          # `simulator: "1"`, not "0": this suite is not purely a host-side
-          # SwiftPM fixture — `CLICommandsAcceptanceTests
-          # .initDetectsXcodeDestinationDespiteSchemeAmbiguity` runs a real
-          # `mutantkit init` against `Fixtures/XcodeProject`, which calls
-          # `XcodeConfigDetector.detectDestination()` -> a real
-          # `xcrun simctl list devices available --json`. Classified "0"
-          # originally, which skips the "Available simulators" preflight
-          # step below (gated on `matrix.simulator == '1'`) — a real CI
-          # failure traced this exactly: `Detected: ...`/`Multiple schemes
-          # found (...)` printed correctly, but `Detected destination: ...`
-          # never appeared, and the test itself reported "failed after
-          # 66.165 seconds" — just past `SimulatorPool`'s 60s default
-          # timeout on `simctl`, on a runner whose CoreSimulator subsystem
-          # this job's own matrix classification told it not to expect to
-          # need. A pre-existing test-topology misclassification P4's own
-          # longer runtime happened to expose, not a P4 product regression
-          # (confirmed: `InitCommand.swift`/`XcodeConfigDetector.swift`/
-          # `SimulatorPool.swift`/this test file are all untouched across
-          # every P4 commit).
-          - fixture: cli-commands
-            filter: CLICommandsAcceptanceTests
-            simulator: "1"
-          # Real-machine XcodeConfigDetector coverage (a real `simctl` call
-          # finding a real destination, including against a real
-          # ambiguous-scheme project), relocated out of the always-run unit
-          # suite: these are integration tests, not deterministic unit
-          # tests, and CI must explicitly declare a simulator dependency for
-          # them rather than run them unconditionally with no such
-          # declaration at all. See `XcodeConfigDetectorAcceptanceTests.swift`'s
-          # own header comment.
-          - fixture: xcode-config-detector
-            filter: XcodeConfigDetectorAcceptanceTests
-            simulator: "1"
-          - fixture: process-supervision
-            filter: ProcessSupervisionAcceptanceTests
-            simulator: "0"
-          # The four below all build the same real .xcodeproj through the
-          # batching/incremental/coverage-selection paths that a 100-mutant
-          # benchmark against a real external project found broken while
-          # every unit test (all fakes, no real xcodebuild invocation or
-          # .xctestrun) stayed green. They are the whole reason this job
-          # exists rather than trusting `unit` alone.
-          - fixture: xcode-batch-testing
-            filter: XcodeBatchTestingAcceptanceTests
-            simulator: "1"
-          - fixture: xcode-batch-testing-ui-target
-            filter: XcodeBatchTestingUITargetAcceptanceTests
-            simulator: "1"
-          # v0.4 Trust Closure Workstream B: batched OnlyTestIdentifiers,
-          # proven for XCTest by xcode-batch-testing above -- this is the
-          # Swift Testing sibling, empirically confirming the bare
-          # qualifiedName (no trailing "()") is the correct form for a
-          # batched Swift Testing target too.
-          - fixture: xcode-batch-testing-swift-testing
-            filter: XcodeBatchTestingSwiftTestingAcceptanceTests
-            simulator: "1"
-          - fixture: xcode-coverage-selection
-            filter: XcodeCoverageSelectionAcceptanceTests
-            simulator: "1"
-          - fixture: xcode-incremental-batch-testing
-            filter: XcodeIncrementalBatchTestingAcceptanceTests
-            simulator: "1"
-          # Real `swiftc -typecheck` proof that RelationalOperatorReplacement-
-          # SchemataLowerer's ternary lowering type-checks at every eligible
-          # operand shape — the same discipline as the batch/incremental
-          # fixtures above, applied to a lowerer still gated out of
-          # SchemataLowererRegistry.builtIn. No schemata runtime binary
-          # involved (see the ror-schemata-differential job below for that),
-          # so it fits this matrix's plain build+test shape.
-          - fixture: ror-schemata-compile
-            filter: RORSchemataCompileViabilityAcceptanceTests
-            simulator: "0"
-          # P8 (CI Safe-Skip Policy): `Acceptance.waveEnabled`
-          # (`Tests/MutantKitTests/Acceptance/AcceptanceWaveSupport.swift`)
-          # gates `XcodeWaveEarlyKillAcceptanceTests` behind
-          # `MUTANTKIT_WAVE_ACCEPTANCE`, which no workflow ever set —
-          # confirmed by `git log` that wave-based early kill has been real,
-          # shipped functionality on `main` for a while (this file's own doc
-          # comment describing "wave execution does not exist yet" predates
-          # that and was never updated), so this real, differential, Xcode
-          # acceptance gate had never executed in any CI run. Reuses the same
-          # `XcodeProject` fixture the `xcode-project` entry above already
-          # builds — no new fixture, no new infra, just the missing opt-in.
-          - fixture: xcode-wave-early-kill
-            filter: XcodeWaveEarlyKillAcceptanceTests
-            simulator: "1"
-            wave: "1"
-          # Substrate for a not-yet-wired-in coverage backend (see
-          # `SwiftPMDirectCoverageRunner`'s own doc comment), but the suite
-          # itself is real, deterministic, and fast (~10s, no simulator) —
-          # left out of this matrix since introduction, which is exactly
-          # why `Sources/AppleBuildAdapters/SwiftPMDirectCoverageRunner.swift`
-          # had 0% measured coverage despite already having tests.
-          - fixture: swiftpm-direct-coverage-runner
-            filter: SwiftPMDirectCoverageRunnerAcceptanceTests
-            simulator: "0"
-          # A project whose local packages sit beside it (`../SwiftMapper`,
-          # `../Logging`): dry-run, run, the confirmation retest, and a
-          # sibling edit invalidating the caches and the checkpoint.
-          - fixture: local-path-dependencies
-            filter: LocalPathDependencyAcceptanceTests
-            simulator: "0"
+        include: ${{ fromJSON(needs.matrix.outputs.acceptance) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Same cache as release-validation.yml's jobs carry, for the same
@@ -748,12 +578,11 @@ jobs:
           set -o pipefail
           swift build --build-tests --enable-code-coverage 2>&1 | tee build.log
 
-      # Fixture-scoped environment for the `xcode-project-schemata` entry
-      # only — `SchemataSupportedMatrixXcodeProjectAcceptanceTests`'s two
+      # Fixture-scoped environment — the `xcode-project-schemata` suite's two
       # provenance/evidence tests need more than a plain build+test —
       # without both steps below they fail deterministically (not flakily):
       #
-      # - `brew install xcodegen`: `startupHitAndReceiptUUIDMatchOnIOSSimulator`
+      # - pinned xcodegen (Scripts/install-tools.sh): `startupHitAndReceiptUUIDMatchOnIOSSimulator`
       #   stages a throwaway .xcodeproj via `xcodegen generate`, which fails
       #   with `env: xcodegen: No such file or directory` (exit 127) when the
       #   tool is absent. Only this suite shells out to xcodegen, so only
@@ -764,17 +593,21 @@ jobs:
       #   the runtime into a real iOS-Simulator chunk — both fail closed with
       #   "no bundled schemata runtime manifest ..." when neither a release
       #   install nor `MUTANTKIT_SCHEMATA_RUNTIME_LIB_OVERRIDE` provides one.
-      #   Same proven recipe as the `ios-simulator-schemata-runtime` job
-      #   (release macOS archive + `build-schemata-runtime.sh` iPhoneSimulator
-      #   slice), exported via $GITHUB_ENV so the `Acceptance` step below —
-      #   and only the runs on these entries — see it. The `xcode-workspace`
-      #   entry needs it for the same reason: its schemata run links the
-      #   runtime into the workspace's chunk build.
+      #   The recipe is the release macOS archive (also the link suite's
+      #   negative control) plus the `build-schemata-runtime.sh` iPhoneSimulator
+      #   slice side by side under one override directory, the shape
+      #   SchemataRuntimeLibraryLocator expects. The
+      #   SchemataIOSSimulatorRuntime{Artifact,Link} suites in the same fixture
+      #   check that layout directly. It is exported via $GITHUB_ENV so the `Acceptance` step below —
+      #   and only the runs on these entries — see it. Any fixture asks for it
+      #   with `schemataRuntime` in ci-fixtures.json; `xcode-workspace-schemata`
+      #   needs it because its run links the runtime into the workspace's chunk
+      #   build.
       - name: Install xcodegen (xcode-project-schemata only)
         if: matrix.fixture == 'xcode-project-schemata'
-        run: brew install xcodegen
-      - name: Schemata runtime archives (xcode-project-schemata and xcode-workspace only)
-        if: matrix.fixture == 'xcode-project-schemata' || matrix.fixture == 'xcode-workspace'
+        run: sudo Scripts/install-tools.sh --prefix /usr/local xcodegen
+      - name: Schemata runtime archives (fixtures with schemataRuntime only)
+        if: matrix.schemataRuntime == '1'
         shell: bash
         run: |
           set -euo pipefail
@@ -825,12 +658,14 @@ jobs:
           # failure would be captured as success.
           set -o pipefail
           test_exit=0
-          swift test --enable-code-coverage --skip-build --filter "${{ matrix.filter }}" 2>&1 \
+          # Every suite named in the filter must have executed a test, not just
+          # some test somewhere: see scripts/assert-tests-ran.sh. A real test
+          # failure above must still win even if the check itself passes.
+          # `serial` fixtures (ci-fixtures.json) run their suites one at a time.
+          IFS='|' read -ra suites <<< "${{ matrix.filter }}"
+          swift test ${{ matrix.serial == '1' && '--no-parallel' || '' }} --enable-code-coverage --skip-build --xunit-output acceptance.xml --filter "${{ matrix.filter }}" 2>&1 \
             | tee acceptance.log || test_exit=$?
-          # P8: a filter matching zero tests must fail this job, not pass it
-          # silently -- see scripts/assert-tests-ran.sh. A real test failure
-          # above must still win even if the count check itself passes.
-          scripts/assert-tests-ran.sh acceptance.log "fixture ${{ matrix.fixture }} (filter ${{ matrix.filter }})" || test_exit=1
+          scripts/assert-tests-ran.sh acceptance.xml "fixture ${{ matrix.fixture }} (filter ${{ matrix.filter }})" "${suites[@]}" || test_exit=1
 
           # A single, narrowly-scoped, documented retry -- not "rerun until
           # green". xcode-project-schemata only (the xcodegen-staged
@@ -855,9 +690,9 @@ jobs:
             echo "::warning::xcode-project-schemata hit the documented xcodebuild scheme-visibility flake -- retrying once."
             mv acceptance.log acceptance-first-attempt.log
             test_exit=0
-            swift test --enable-code-coverage --skip-build --filter "${{ matrix.filter }}" 2>&1 \
+            swift test --enable-code-coverage --skip-build --xunit-output acceptance.xml --filter "${{ matrix.filter }}" 2>&1 \
               | tee acceptance.log || test_exit=$?
-            scripts/assert-tests-ran.sh acceptance.log "fixture ${{ matrix.fixture }} (filter ${{ matrix.filter }})" || test_exit=1
+            scripts/assert-tests-ran.sh acceptance.xml "fixture ${{ matrix.fixture }} (filter ${{ matrix.filter }})" "${suites[@]}" || test_exit=1
           fi
 
           exit $test_exit
@@ -989,8 +824,8 @@ jobs:
           # end the step before the zero-tests check ran.
           set -o pipefail
           test_exit=0
-          swift test --skip-build 2>&1 | tee test.log || test_exit=$?
-          Scripts/assert-tests-ran.sh test.log "unit (all suites, Xcode 26.6)" || test_exit=1
+          swift test --skip-build --xunit-output unit.xml 2>&1 | tee test.log || test_exit=$?
+          Scripts/assert-tests-ran.sh unit.xml "unit (all suites, Xcode 26.6)" || test_exit=1
           exit $test_exit
       - name: Upload unit failure logs
         if: failure() || cancelled()
@@ -1002,6 +837,158 @@ jobs:
             build.log
             test.log
 
+  # Linux port, stage 1: the portable modules (MutationModel, SwiftFrontend,
+  # SwiftCoreOperators, ApplePlatformOperators, MutationPlanner, Reporting,
+  # MuterCompatibility) and the unit tests that need only them, built from the
+  # real repository layout by the same Package.swift (its Linux branch leaves
+  # out the macOS-only execution layer, the CLI and the Mach-O runtime). Not part
+  # of `merge-gate` yet: it is a new signal, promoted by a deliberate edit once it
+  # has proven stable.
+  #
+  # Runs on the runner HOST, not in a job container: Linux process supervision
+  # needs a writable (delegated) cgroup v2 subtree and refuses to run without
+  # one, and a default job container has a read-only cgroupfs. The tests run in
+  # `systemd-run --user --scope -p Delegate=yes`, which gives them a delegated
+  # scope without privileges, so the cgroup tests really run (never skipped).
+  # The toolchain is the pinned swift.org release (Scripts/tool-versions.env),
+  # sha256-verified, not the version the runner image happens to ship.
+  unit-linux:
+    name: Unit tests (Linux, portable modules)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Toolchain (pinned Swift, sha256-verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          # Prerequisites of the official toolchain, plus the tools the process tests spawn
+          # (/usr/bin/pgrep, /usr/bin/tail) and Scripts/assert-tests-ran.sh needs (python3).
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            binutils git libc6-dev libcurl4-openssl-dev libedit2 libgcc-13-dev libpython3-dev libsqlite3-0 \
+            libstdc++-13-dev libxml2-dev libncurses-dev pkg-config tzdata zlib1g-dev procps coreutils python3
+          Scripts/install-swift-linux.sh --prefix "$RUNNER_TEMP/swift"
+          echo "$RUNNER_TEMP/swift/usr/bin" >> "$GITHUB_PATH"
+      - name: Delegated cgroup (systemd-run --user --scope -p Delegate=yes)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Fail here, with the reason, if the host cannot give a delegated scope: the tests below would otherwise
+          # all refuse to run. The scope's own cgroup must be writable by this user.
+          systemd-run --user --scope -p Delegate=yes --expand-environment=no --quiet bash -c '
+            set -euo pipefail
+            cgroup=/sys/fs/cgroup$(sed "s#0::##" /proc/self/cgroup)
+            echo "scope cgroup: $cgroup"
+            test -w "$cgroup/cgroup.procs"
+            mkdir "$cgroup/ci-probe" && rmdir "$cgroup/ci-probe"
+            echo "delegated cgroup v2: ok"'
+      - name: Schemata runtime byte order (non-Apple branch)
+        run: Scripts/check-protocol-v3-byteorder.sh
+      - name: Build
+        shell: bash
+        run: |
+          set -o pipefail
+          swift build --build-tests 2>&1 | tee build.log
+      - name: Test
+        shell: bash
+        run: |
+          # `|| test_exit=$?`: errexit is on, so a bare failing pipeline would
+          # end the step before the zero-tests check ran.
+          set -o pipefail
+          test_exit=0
+          # In a delegated scope, so every attempt can get its own cgroup (see the job comment).
+          systemd-run --user --scope -p Delegate=yes --expand-environment=no --quiet \
+            bash -c 'set -o pipefail; swift test --skip-build --xunit-output unit.xml 2>&1 | tee test.log' || test_exit=$?
+          # The cgroup suite must have executed: a rename, a filter or a gate must not leave a green job that never exercised it.
+          Scripts/assert-tests-ran.sh unit.xml "unit (portable modules, Linux)" ProcessSupervisorLinuxContainmentTests || test_exit=1
+          exit $test_exit
+      - name: Upload unit failure logs
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unit-linux-failure-logs
+          if-no-files-found: ignore
+          path: |
+            build.log
+            test.log
+            unit.xml
+            unit-swift-testing.xml
+
+  # The SwiftPM acceptance suites on Linux: the real `mutantkit` binary plans and
+  # runs the Swift package fixture (isolated mode, ELF build-product identity) and
+  # the suites name the mutants that must die and survive. Runs like unit-linux:
+  # on the host with the pinned toolchain, inside a delegated cgroup v2 scope, since
+  # process supervision on Linux contains every tool run in its own cgroup.
+  # Informational, like unit-linux, until the Linux port is declared supported.
+  acceptance-linux:
+    name: Acceptance (swift-package) (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Toolchain (pinned Swift, sha256-verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          # Prerequisites of the official toolchain, plus python3 for Scripts/assert-tests-ran.sh.
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            binutils git libc6-dev libcurl4-openssl-dev libedit2 libgcc-13-dev libpython3-dev libsqlite3-0 \
+            libstdc++-13-dev libxml2-dev libncurses-dev pkg-config tzdata zlib1g-dev procps coreutils python3
+          Scripts/install-swift-linux.sh --prefix "$RUNNER_TEMP/swift"
+          echo "$RUNNER_TEMP/swift/usr/bin" >> "$GITHUB_PATH"
+      - name: Delegated cgroup (systemd-run --user --scope -p Delegate=yes)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Fail here, with the reason, if the host cannot give a delegated scope: every
+          # mutantkit run below would otherwise refuse to start.
+          systemd-run --user --scope -p Delegate=yes --expand-environment=no --quiet bash -c '
+            set -euo pipefail
+            cgroup=/sys/fs/cgroup$(sed "s#0::##" /proc/self/cgroup)
+            echo "scope cgroup: $cgroup"
+            test -w "$cgroup/cgroup.procs"
+            mkdir "$cgroup/ci-probe" && rmdir "$cgroup/ci-probe"
+            echo "delegated cgroup v2: ok"'
+      - name: Build
+        shell: bash
+        run: |
+          # The suites drive .build/debug/mutantkit, so the executable is built by name too.
+          set -o pipefail
+          { swift build --build-tests && swift build --product mutantkit; } 2>&1 | tee build.log
+      - name: Acceptance
+        shell: bash
+        env:
+          MUTANTKIT_ACCEPTANCE: "1"
+          MUTANTKIT_ACCEPTANCE_SIMULATOR: "0"
+          ACCEPTANCE_FILTER: "SwiftPackageMacOSAcceptanceTests|SwiftPackageMacOSProjectPathAcceptanceTests|SwiftPackageMacOSXCTestXUnitAcceptanceTests"
+        run: |
+          # `|| test_exit=$?`: errexit is on, so a bare failing pipeline would
+          # end the step before the zero-tests check ran.
+          set -o pipefail
+          test_exit=0
+          IFS='|' read -ra suites <<< "$ACCEPTANCE_FILTER"
+          # In a delegated scope, so every supervised run can get its own cgroup (see the job comment).
+          systemd-run --user --scope -p Delegate=yes --expand-environment=no --quiet \
+            bash -c 'set -o pipefail; swift test --skip-build --xunit-output acceptance.xml --filter "$ACCEPTANCE_FILTER" 2>&1 | tee acceptance.log' \
+            || test_exit=$?
+          Scripts/assert-tests-ran.sh acceptance.xml "fixture swift-package (Linux)" "${suites[@]}" || test_exit=1
+          exit $test_exit
+      - name: Upload acceptance failure logs
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: acceptance-linux-failure-logs
+          if-no-files-found: ignore
+          path: |
+            build.log
+            acceptance.log
+            acceptance.xml
+            acceptance-swift-testing.xml
+
   # Xcode 26.6 compatibility lane (macos-26 image): the reduced set of
   # fixtures that prove the previous toolchain generation still works for
   # SwiftPM packages, local-path dependencies and an Xcode project in the
@@ -1009,21 +996,13 @@ jobs:
   # whole acceptance matrix: it contributes no coverage profiles.
   acceptance-xcode-26:
     name: Acceptance (${{ matrix.fixture }}) (Xcode 26.6)
+    needs: matrix
     runs-on: macos-26
-    timeout-minutes: 30
+    timeout-minutes: ${{ matrix.timeoutMinutes }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - fixture: swift-package
-            filter: SwiftPackageMacOSAcceptanceTests|SwiftPackageMacOSProjectPathAcceptanceTests
-            simulator: "0"
-          - fixture: local-path-dependencies
-            filter: LocalPathDependencyAcceptanceTests
-            simulator: "0"
-          - fixture: xcode-project-isolated
-            filter: XcodeProjectAcceptanceTests
-            simulator: "1"
+        include: ${{ fromJSON(needs.matrix.outputs.acceptance-xcode-26) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Cache SwiftPM dependencies
@@ -1067,9 +1046,10 @@ jobs:
           # check below ran.
           set -o pipefail
           test_exit=0
-          swift test --skip-build --filter "${{ matrix.filter }}" 2>&1 \
+          IFS='|' read -ra suites <<< "${{ matrix.filter }}"
+          swift test --skip-build --xunit-output acceptance.xml --filter "${{ matrix.filter }}" 2>&1 \
             | tee acceptance.log || test_exit=$?
-          Scripts/assert-tests-ran.sh acceptance.log "fixture ${{ matrix.fixture }} (filter ${{ matrix.filter }}, Xcode 26.6)" || test_exit=1
+          Scripts/assert-tests-ran.sh acceptance.xml "fixture ${{ matrix.fixture }} (filter ${{ matrix.filter }}, Xcode 26.6)" "${suites[@]}" || test_exit=1
           exit $test_exit
       - name: Upload acceptance failure logs
         if: failure() || cancelled()
@@ -1174,7 +1154,7 @@ jobs:
           github.event_name != 'pull_request' ||
           github.event.pull_request.head.repo.full_name == github.repository
         continue-on-error: true
-        uses: SonarSource/sonarqube-scan-action@d209202bc7d53ff1cc128f7f907dac145c9d6ae9 # v8.3.0
+        uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
         with:
@@ -1238,10 +1218,10 @@ jobs:
           # before something that does depend on running is added below.
           set -o pipefail
           test_exit=0
-          swift test --filter RORSchemataIsolatedDifferentialAcceptanceTests 2>&1 \
+          swift test --xunit-output acceptance.xml --filter RORSchemataIsolatedDifferentialAcceptanceTests 2>&1 \
             | tee acceptance.log || test_exit=$?
-          # P8: see scripts/assert-tests-ran.sh -- zero matched tests must fail this job.
-          scripts/assert-tests-ran.sh acceptance.log "RORSchemataIsolatedDifferentialAcceptanceTests" || test_exit=1
+          # P8: see scripts/assert-tests-ran.sh -- the named suite must execute.
+          scripts/assert-tests-ran.sh acceptance.xml "RORSchemataIsolatedDifferentialAcceptanceTests" RORSchemataIsolatedDifferentialAcceptanceTests || test_exit=1
           exit $test_exit
       - name: Upload failure logs
         if: failure()
@@ -1253,103 +1233,17 @@ jobs:
             build.log
             acceptance.log
 
-  # Separate from both `acceptance` and `ror-schemata-differential` for the same
-  # reason as the latter: it needs a real, non-default
-  # MUTANTKIT_SCHEMATA_RUNTIME_LIB_OVERRIDE layout that the plain matrix build+test
-  # steps never produce — here, BOTH the macOS archive (`swift build`'s normal
-  # product, needed as this suite's negative control) AND the iOS-Simulator archive
-  # (produced only by scripts/build-schemata-runtime.sh, which nothing else in CI
-  # runs) living side by side under one override directory, exactly the shape
-  # SchemataRuntimeLibraryLocator expects. An earlier draft of this feature had no
-  # job that actually exercised this combination in CI at all — the new acceptance
-  # suites existed but nothing wired MUTANTKIT_SCHEMATA_RUNTIME_LIB_OVERRIDE for
-  # them, so they would have failed closed with `missingOverride` the first time
-  # anyone ran them here, silently never proving anything past a developer's own
-  # laptop. This job is that wiring.
-  ios-simulator-schemata-runtime:
-    name: iOS-Simulator schemata runtime (build + link viability)
-    runs-on: xcode-27
-    # Same reasoning as `acceptance`'s own ceiling: real build/link/test
-    # work, bounded rather than unbounded.
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # Same cache as release-validation.yml's jobs carry, for the same
-      # reason: the dependency resolve + checkout of swift-syntax is the
-      # bulk of the cold build this job pays on every run.
-      - name: Cache SwiftPM dependencies
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            .build/checkouts
-            .build/repositories
-            ~/Library/Caches/org.swift.swiftpm
-          key: ${{ runner.os }}-spm-${{ hashFiles('Package.resolved') }}
-          restore-keys: |
-            ${{ runner.os }}-spm-
-      - name: Select pinned Xcode (27.0)
-        run: sudo xcode-select -s /Applications/Xcode_27.0.app
-      - name: Toolchain
-        run: swift --version && xcodebuild -version
-      - name: Build the macOS schemata runtime static library (this suite's negative control)
-        run: swift build -c release --product MutantKitSchemataRuntime
-      - name: Build the iOS-Simulator schemata runtime static library
-        run: scripts/build-schemata-runtime.sh "$GITHUB_WORKSPACE/.build/release"
-      - name: Build tests
-        shell: bash
-        run: |
-          set -o pipefail
-          swift build --build-tests 2>&1 | tee build.log
-      - name: iOS-Simulator runtime acceptance
-        shell: bash
-        env:
-          MUTANTKIT_ACCEPTANCE: "1"
-          MUTANTKIT_SCHEMATA_RUNTIME_LIB_OVERRIDE: ${{ github.workspace }}/.build/release
-        run: |
-          # `|| test_exit=$?` for the reason spelled out on the `Acceptance`
-          # step above: `shell: bash` runs with errexit on, which would end
-          # the step at the pipeline and skip `assert-tests-ran.sh`.
-          set -o pipefail
-          test_exit=0
-          swift test --filter "SchemataIOSSimulatorRuntimeArtifactAcceptanceTests|SchemataIOSSimulatorRuntimeLinkAcceptanceTests" 2>&1 \
-            | tee acceptance.log || test_exit=$?
-          # P8: see scripts/assert-tests-ran.sh -- zero matched tests must fail this job.
-          scripts/assert-tests-ran.sh acceptance.log "SchemataIOSSimulatorRuntime*AcceptanceTests" || test_exit=1
-          exit $test_exit
-      - name: Upload failure logs
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ios-simulator-schemata-runtime-failure-logs
-          if-no-files-found: ignore
-          path: |
-            build.log
-            acceptance.log
-
-  # The one required status. Every other job in this workflow is
-  # unconditional — this workflow has no `route`, so nothing here is ever
-  # deliberately skipped — which makes the expected result table static:
-  # all five must genuinely report `success`.
+  # The one required status. Every job it `needs` is unconditional and must
+  # report `success`: a skip or a cancellation means something did not run,
+  # which is precisely what must not pass unnoticed (including the `matrix`
+  # job, whose failure skips the acceptance jobs). The set of jobs is the
+  # `needs:` list below and nothing else -- the result check reads `needs`
+  # itself, so there is no second list of names to keep in step.
   #
-  # `if: always()`, not the default `success()`: this job's entire purpose is
-  # to report on the others, including when one of them fails or GitHub
-  # cancels it. Under the default condition it would be skipped in exactly
-  # that case, leaving the one check meant to be authoritative silently
-  # absent rather than red — the CI-layer form of "zero work is never
-  # success", and the shape this repository's own trust invariants exist to
-  # rule out.
-  #
-  # Deliberately simpler than a `route`-driven merge-gate, which derives
-  # each job's expected result from a `route` job's declared
-  # execution plan. With no `route` here there is no plan to compare
-  # against, so mirroring that machinery would add a permissive failure mode
-  # (a mis-derived expectation reading as an intentional skip) in exchange
-  # for nothing. If `route` is ever restored, this must be replaced by the
-  # route-aware form rather than left alongside it.
-  #
-  # A skipped or cancelled dependency fails this gate. That is intended: on
-  # this workflow a skip is never intentional, so it is a signal that
-  # something did not run, which is precisely what must not pass unnoticed.
+  # `if: always()`, not the default `success()`: under the default condition
+  # this job would be skipped when a dependency fails or is cancelled,
+  # leaving the one check meant to be authoritative silently absent rather
+  # than red.
   merge-gate:
     name: Merge gate
     runs-on: ubuntu-latest
@@ -1358,41 +1252,24 @@ jobs:
       - lint
       - analyze
       - complexity
+      - matrix
       - unit
       - acceptance
       - ror-schemata-differential
-      - ios-simulator-schemata-runtime
       - unit-xcode-26
       - acceptance-xcode-26
     if: always()
     steps:
       - name: Confirm every required job succeeded
         shell: bash
+        env:
+          NEEDS: ${{ toJSON(needs) }}
         run: |
           set -euo pipefail
-          failed="false"
-
-          check() {
-            local name="$1" actual="$2"
-            echo "$name -> $actual (expected: success)"
-            if [ "$actual" != "success" ]; then
-              echo "::error::$name reported '$actual'; every job in this workflow is unconditional, so anything other than success — including a skip or a cancellation — means it did not run to completion"
-              failed="true"
-            fi
-          }
-
-          check "lint" "${{ needs.lint.result }}"
-          check "analyze" "${{ needs.analyze.result }}"
-          check "complexity" "${{ needs.complexity.result }}"
-          check "unit" "${{ needs.unit.result }}"
-          check "acceptance" "${{ needs.acceptance.result }}"
-          check "ror-schemata-differential" "${{ needs.ror-schemata-differential.result }}"
-          check "ios-simulator-schemata-runtime" "${{ needs.ios-simulator-schemata-runtime.result }}"
-          check "unit-xcode-26" "${{ needs.unit-xcode-26.result }}"
-          check "acceptance-xcode-26" "${{ needs.acceptance-xcode-26.result }}"
-
-          if [ "$failed" = "true" ]; then
-            echo "::error::merge-gate: at least one required job did not succeed"
+          jq -r 'to_entries[] | "\(.key) -> \(.value.result) (expected: success)"' <<<"$NEEDS"
+          [ "$(jq 'length' <<<"$NEEDS")" -gt 0 ] || { echo "::error::merge-gate: no required jobs were evaluated"; exit 1; }
+          if jq -e 'any(.[]; .result != "success")' <<<"$NEEDS" >/dev/null; then
+            echo "::error::merge-gate: at least one required job did not succeed (a skip or cancellation counts)"
             exit 1
           fi
           echo "merge-gate: every required job succeeded"

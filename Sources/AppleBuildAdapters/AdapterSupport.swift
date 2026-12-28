@@ -2,6 +2,7 @@ import Foundation
 import MutationExecution
 import MutationModel
 import SwiftFrontend
+import SwiftPMToolchain
 
 /// Absolute paths to the tools these adapters spawn.
 ///
@@ -10,7 +11,15 @@ import SwiftFrontend
 /// through `xcrun`, so the active toolchain — not this process's environment —
 /// decides which `swift` or `simctl` actually runs.
 enum ToolPaths {
-    static let xcrun = "/usr/bin/xcrun"
+    static let xcrun = HostToolchain.macOSXcrun
+    /// `swift` for this host: `xcrun swift` on macOS, the `swift` on `PATH` on Linux.
+    static let swift = HostToolchain.swiftCommand()
+
+    /// `swift <arguments>` for a build or test command, with the host's build-system flags.
+    static func swiftBuilding(_ arguments: [String]) -> [String] {
+        swift.arguments(arguments + HostToolchain.buildSystemArguments())
+    }
+
     static let xcodebuild = "/usr/bin/xcodebuild"
 }
 
@@ -31,7 +40,7 @@ public enum SchemataWriteError: Error, Equatable, CustomStringConvertible {
 enum SchemataSourceWriter {
     static func write(_ source: SchemataSourceFile, in workspace: URL) throws {
         let destination = try resolveWriteURL(in: workspace, relativePath: source.relativePath)
-        try Data(source.contents.utf8).write(to: destination, options: .atomic)
+        try SourceRewrite.write(Data(source.contents.utf8), to: destination)
     }
 
     /// The same directory-traversal discipline `WorkspaceManager
@@ -131,123 +140,6 @@ enum OutputRedactor {
     }
 }
 
-/// Hashes built test products so a mutant's binary can be proven different
-/// from the baseline's.
-///
-/// Only the executable code inside each test bundle is hashed — not the bundle,
-/// and not even the whole binary. `MachOCodeHash` explains why in detail; the
-/// short version is that two builds of identical source differ in their UUID,
-/// embedded `#file` paths and coverage tables, so any broader hash would report
-/// every mutant as activated and prove nothing.
-enum TestProductHasher {
-    /// Combines the code in every test bundle under `directory` into one hash.
-    ///
-    /// Returns `nil` when no test binary is found or none can be read, which the
-    /// caller must treat as "activation unproven" rather than as an
-    /// empty-but-valid hash.
-    static func hash(productsDirectory directory: URL, workspaceRoot: URL) -> String? {
-        let bundles = testBundles(in: directory)
-        guard !bundles.isEmpty else { return nil }
-
-        // Sorted by bundle-relative name so directory enumeration order, which is
-        // not stable across machines, cannot change the hash.
-        let componentHashes = bundles
-            .compactMap { bundle -> (String, String)? in
-                guard let binary = executable(inBundle: bundle),
-                      let hash = MachOCodeHash.codeHash(ofBinaryAt: binary, workspaceRoot: workspaceRoot)
-                else { return nil }
-                return (bundle.lastPathComponent, hash)
-            }
-            .sorted { $0.0 < $1.0 }
-
-        guard !componentHashes.isEmpty else { return nil }
-        return ContentHash.of(componentHashes.map { "\($0.0):\($0.1)" }.joined(separator: "\n"))
-    }
-
-    /// Bundle kinds whose binary can carry the mutated code.
-    ///
-    /// `.xctest` alone is not enough, and assuming it was is a subtle way to get
-    /// everything wrong. A Swift package statically links the module under test
-    /// into the test bundle, so the test binary moves when the source does. An
-    /// Xcode project does not: the code lives in its own framework or app, and
-    /// the `.xctest` merely links against it. Hashing only test bundles there
-    /// yields a hash identical to the baseline's for every mutant — which reads
-    /// as "the mutation never ran" for the whole run.
-    private static let bundleExtensions: Set<String> = ["xctest", "framework", "app", "appex", "bundle"]
-
-    /// Xcode's "Debug Dylib" build acceleration — on by default for
-    /// Debug/simulator builds on recent toolchains — moves an Xcode-project
-    /// app or framework target's own compiled code out of its host executable
-    /// and into a loose `<Target>.debug.dylib` sitting directly inside the
-    /// `.app`/`.framework`, so an incremental rebuild can relink just that
-    /// dylib instead of the whole product. The host executable left behind is
-    /// a near-empty stub that loads it at runtime.
-    ///
-    /// Found on a real Xcode-project iOS app where
-    /// every single mutant — across four different files, two different
-    /// targets — reported `mutationNotActivated`: the main executable really
-    /// was byte-identical every time, because none of the mutated code was
-    /// ever in it. `App.debug.dylib`, sitting unnoticed beside it, was 13.5 MB
-    /// against the executable's 58 KB and carried the entire app.
-    /// `bundleExtensions` has no entry for a loose file, so it was invisible
-    /// to the scan.
-    private static let looseDylibExtension = "dylib"
-
-    private static func testBundles(in directory: URL) -> [URL] {
-        // SwiftPM publishes `.build/debug` as a symlink to the real
-        // per-architecture directory, and the enumerator will not traverse a
-        // symlink handed to it as its root — it silently yields nothing. That
-        // reads downstream as "no test binary", which the classifier correctly
-        // but uselessly reports as activation-unproven for every mutant.
-        guard let enumerator = FileManager.default.enumerator(
-            at: directory.resolvingSymlinksInPath(),
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
-        ) else { return [] }
-
-        var found: [URL] = []
-        for case let url as URL in enumerator where bundleExtensions.contains(url.pathExtension) {
-            found.append(url)
-            // A debug dylib sits directly inside the bundle it belongs to, not
-            // nested in a bundle of its own, so it has to be picked up here —
-            // one level down is skipped below along with everything else.
-            found.append(contentsOf: looseDylibs(directlyInside: url))
-            // Nested bundles — a framework embedded in an app, an `.xctest`
-            // inside it — are reached through their container's own binary, and
-            // descending would hash the same Mach-O twice under two names.
-            enumerator.skipDescendants()
-        }
-        return found
-    }
-
-    private static func looseDylibs(directlyInside bundle: URL) -> [URL] {
-        let contents = (try? FileManager.default.contentsOfDirectory(
-            at: bundle, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
-        )) ?? []
-        return contents.filter { $0.pathExtension == looseDylibExtension }
-    }
-
-    /// Finds the Mach-O inside a bundle.
-    ///
-    /// Layout differs by platform and bundle kind: macOS bundles nest the binary
-    /// under `Contents/MacOS`, while iOS bundles and frameworks put it at the top
-    /// level under the bundle's own name. A loose dylib is not a bundle at all —
-    /// it already *is* the Mach-O.
-    private static func executable(inBundle bundle: URL) -> URL? {
-        guard bundle.pathExtension != looseDylibExtension else {
-            return FileManager.default.fileExists(atPath: bundle.path) ? bundle : nil
-        }
-
-        let name = bundle.deletingPathExtension().lastPathComponent
-        let candidates = [
-            bundle.appendingPathComponent("Contents/MacOS/\(name)"),
-            bundle.appendingPathComponent("Versions/A/\(name)"),
-            bundle.appendingPathComponent(name)
-        ]
-        return candidates.first { FileManager.default.fileExists(atPath: $0.path) }
-    }
-}
-
 /// Builds a `CommandRecord` from a supervised run.
 ///
 /// Every command this module spawns is recorded, because `reproduce` must be able
@@ -263,13 +155,29 @@ enum CommandRecording {
             executable: executable,
             arguments: arguments,
             workingDirectory: workingDirectory.path,
-            exitCode: result?.exitCode,
+            exitCode: result.flatMap { $0.exitStatusAvailable ? $0.exitCode : nil },
             durationSeconds: result?.durationSeconds
         )
     }
 }
 
 extension ProcessResult {
+    /// Why the process failed, never empty: a timeout (naming the budget it was
+    /// held to when the caller knows it), an uncaptured stream, stderr, or the
+    /// exit status when stderr is blank.
+    func failureDiagnosis(budgetSeconds: Double? = nil) -> String {
+        func seconds(_ value: Double) -> String { String(format: "%.0f", value) }
+        if timedOut {
+            let budget = budgetSeconds.map { " at its \(seconds($0))s budget" } ?? ""
+            return "timed out after \(seconds(durationSeconds))s\(budget)"
+        }
+        guard outputComplete else { return "the process's output could not be fully captured" }
+        let stderr = String(decoding: standardError, as: UTF8.self)
+        if !stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return stderr }
+        if let terminatingSignal { return "terminated by signal \(terminatingSignal) with no stderr" }
+        return "exited with status \(exitCode) with no stderr"
+    }
+
     /// Redacted stdout and stderr together, in the order a reader expects.
     var combinedOutput: String {
         let out = String(decoding: standardOutput, as: UTF8.self)
@@ -294,9 +202,18 @@ let defaultProcessRunner: ProcessRunner = { executable, arguments, workingDirect
 }
 
 /// Free space on the volume holding `url`, in bytes.
-func availableDiskSpace(at url: URL) -> Int64? {
-    let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
-    return values?.volumeAvailableCapacityForImportantUsage
+public func availableDiskSpace(at url: URL) -> Int64? {
+    #if canImport(Darwin)
+        let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        return values?.volumeAvailableCapacityForImportantUsage
+    #else
+        // Foundation on Linux has no volume-capacity resource key: ask the filesystem directly
+        // (blocks an unprivileged process may still use, times the fragment size).
+        var stats = statvfs()
+        guard statvfs(url.path, &stats) == 0 else { return nil }
+        let (bytes, overflow) = Int64(stats.f_bavail).multipliedReportingOverflow(by: Int64(stats.f_frsize))
+        return overflow ? nil : bytes
+    #endif
 }
 
 func formatBytes(_ bytes: Int64) -> String {

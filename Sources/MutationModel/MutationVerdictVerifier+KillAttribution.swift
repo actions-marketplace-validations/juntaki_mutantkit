@@ -19,12 +19,20 @@ extension MutationVerdictVerifier {
     ) -> (Classification, [ConfirmationStep]) {
         var folded = classification
         var chain: [ConfirmationStep] = []
+        var earlierRunIDs: Set<RunID> = []
         for confirmation in confirmations {
             let before = folded.outcome
-            folded = confirm(folded, confirmation: confirmation, primaryApplicationEvidence: primaryApplicationEvidence)
+            let primaryRun = folded.decidingRun
+            folded = confirm(
+                folded, confirmation: confirmation, primaryApplicationEvidence: primaryApplicationEvidence,
+                earlierRunIDs: earlierRunIDs
+            )
+            if let runID = confirmation.schemataObservation?.expectation.runID { earlierRunIDs.insert(runID) }
             chain.append(ConfirmationStep(
                 kind: confirmation.kind.stepName, outcomeBefore: before, outcomeAfter: folded.outcome,
-                confirmingStatus: confirmation.run.status.rawValue
+                confirmingStatus: confirmation.run.status.rawValue,
+                timeoutBasis: confirmation.kind == .timeout && folded.outcome == .verifiedTimeout
+                    ? TimeoutConfirmationBasis(primary: primaryRun, confirming: confirmation.run) : nil
             ))
         }
         return (folded, chain)
@@ -124,7 +132,7 @@ extension MutationEvidence {
             sourceBeforeHash: sourceBeforeHash, sourceAfterHash: sourceAfterHash, sourceDiff: sourceDiff,
             buildProductHash: buildProductHash, applicationEvidence: applicationEvidence,
             buildCommand: buildCommand, testCommand: testCommand, resultArtifact: resultArtifact,
-            crashConfirmation: crashConfirmation, timeoutConfirmation: timeoutConfirmation,
+            resultArtifactDigest: resultArtifactDigest, crashConfirmation: crashConfirmation, timeoutConfirmation: timeoutConfirmation,
             testAttempts: testAttempts, assertionKillConfirmation: killConfirmation,
             assertionKillAttribution: attribution, confirmationChain: chain
         )

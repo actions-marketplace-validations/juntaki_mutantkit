@@ -21,7 +21,7 @@ struct SchemeDiscoveryObservationLogTests {
     private func adapter(
         logPath: String?, processRunner: @escaping ProcessRunner
     ) -> XcodeBuildAdapter {
-        let root = FileManager.default.temporaryDirectory
+        let root = TestTemp.root
         var adapter = XcodeBuildAdapter(
             configuration: Configuration(),
             kind: .xcodeProject,
@@ -29,14 +29,15 @@ struct SchemeDiscoveryObservationLogTests {
             projectRoot: root,
             resolvedDestination: nil,
             simulators: SimulatorPool(workingDirectory: root),
-            processRunner: processRunner
+            processRunner: processRunner,
+            loadSampler: { (0, 1) }
         )
         adapter.schemeDiscoveryLogPath = logPath
         return adapter
     }
 
     private func temporaryPath() -> String {
-        FileManager.default.temporaryDirectory
+        TestTemp.root
             .appendingPathComponent("scheme-discovery-\(UUID().uuidString).jsonl").path
     }
 
@@ -72,7 +73,7 @@ struct SchemeDiscoveryObservationLogTests {
         let runner: ProcessRunner = { _, _, _, _ in self.listing(["Demo"]) }
 
         let schemes = await adapter(logPath: nil, processRunner: runner)
-            .discoverSchemes(in: FileManager.default.temporaryDirectory)
+            .discoverSchemes(in: TestTemp.root)
 
         #expect(schemes == ["Demo"])
         #expect(!FileManager.default.fileExists(atPath: path))
@@ -83,7 +84,7 @@ struct SchemeDiscoveryObservationLogTests {
         let runner: ProcessRunner = { _, _, _, _ in self.listing(["Demo"]) }
 
         let schemes = await adapter(logPath: "", processRunner: runner)
-            .discoverSchemes(in: FileManager.default.temporaryDirectory)
+            .discoverSchemes(in: TestTemp.root)
 
         #expect(schemes == ["Demo"])
     }
@@ -95,7 +96,7 @@ struct SchemeDiscoveryObservationLogTests {
         let runner: ProcessRunner = { _, _, _, _ in self.listing(["Demo", "DemoTests"]) }
 
         _ = await adapter(logPath: path, processRunner: runner)
-            .discoverSchemes(in: FileManager.default.temporaryDirectory)
+            .discoverSchemes(in: TestTemp.root)
 
         let rows = try rows(at: path)
         #expect(rows.count == 1)
@@ -115,7 +116,7 @@ struct SchemeDiscoveryObservationLogTests {
         let runner: ProcessRunner = { _, _, _, _ in self.timedOut }
 
         _ = await adapter(logPath: path, processRunner: runner)
-            .discoverSchemes(in: FileManager.default.temporaryDirectory)
+            .discoverSchemes(in: TestTemp.root)
 
         let row = try #require(rows(at: path).first)
         #expect(row["outcome"] as? String == "did-not-succeed")
@@ -138,7 +139,7 @@ struct SchemeDiscoveryObservationLogTests {
         let runner: ProcessRunner = { _, _, _, _ in self.listing([]) }
 
         _ = await adapter(logPath: path, processRunner: runner)
-            .discoverSchemes(in: FileManager.default.temporaryDirectory)
+            .discoverSchemes(in: TestTemp.root)
 
         let rows = try rows(at: path)
         #expect(rows.count == 3)
@@ -158,7 +159,7 @@ struct SchemeDiscoveryObservationLogTests {
         let runner: ProcessRunner = { _, _, _, _ in incomplete }
 
         _ = await adapter(logPath: path, processRunner: runner)
-            .discoverSchemes(in: FileManager.default.temporaryDirectory)
+            .discoverSchemes(in: TestTemp.root)
 
         let rows = try rows(at: path)
         #expect(rows.count == 1)
@@ -176,7 +177,7 @@ struct SchemeDiscoveryObservationLogTests {
 
         for _ in 0 ..< 3 {
             _ = await adapter(logPath: path, processRunner: runner)
-                .discoverSchemes(in: FileManager.default.temporaryDirectory)
+                .discoverSchemes(in: TestTemp.root)
         }
 
         #expect(try rows(at: path).count == 3)
@@ -186,7 +187,8 @@ struct SchemeDiscoveryObservationLogTests {
     func rowIsSingleLineJSON() throws {
         let line = SchemeDiscoveryObservationLog.line(
             attempt: 0, outcome: .schemesFound, result: listing(["Demo"]),
-            schemeCount: 1, budgetSeconds: 120
+            schemeCount: 1,
+            budget: LoadScaledBudget(base: 120, load1: 0, cores: 1)
         )
 
         #expect(line.hasSuffix("\n"))
@@ -198,7 +200,8 @@ struct SchemeDiscoveryObservationLogTests {
     @Test("A row for a process that never started carries no invented timing")
     func omitsTimingWhenNothingRan() throws {
         let line = SchemeDiscoveryObservationLog.line(
-            attempt: 0, outcome: .notStarted, result: nil, schemeCount: 0, budgetSeconds: 120
+            attempt: 0, outcome: .notStarted, result: nil, schemeCount: 0,
+            budget: LoadScaledBudget(base: 120, load1: 0, cores: 1)
         )
 
         let row = try #require(

@@ -26,6 +26,9 @@ public struct RunManifest: Codable, Sendable {
     /// resolve (a Swift package on macOS).
     public let resolvedDestination: ResolvedDestination?
     public let scheme: String?
+    /// How `scheme` was chosen. `nil` when there is no scheme, and on manifests
+    /// written before this field existed (decoded as absence).
+    public let schemeSource: SchemeSource?
     public let testTargets: [String]
     public let extraTestArguments: [String]
     /// The effective per-mutant timeout this run actually used —
@@ -45,6 +48,9 @@ public struct RunManifest: Codable, Sendable {
     /// field existed (decoded as absence), and for runs whose destination was
     /// never a simulator.
     public let simulatorPreparation: SimulatorPreparationRecord?
+    /// The build/test job budget this run split across its workers (`-j` / `-jobs` of every invocation).
+    /// `nil` on manifests written before this field existed (decoded as absence).
+    public let jobBudget: JobBudget?
 
     public init(
         planID: String,
@@ -52,6 +58,7 @@ public struct RunManifest: Codable, Sendable {
         startedAt: Date,
         resolvedDestination: ResolvedDestination?,
         scheme: String?,
+        schemeSource: SchemeSource? = nil,
         testTargets: [String],
         extraTestArguments: [String],
         mutantTimeoutSeconds: Double,
@@ -59,13 +66,15 @@ public struct RunManifest: Codable, Sendable {
         toolchain: ToolchainFingerprint,
         configurationHash: String,
         resourceSnapshot: ResourceSnapshot? = nil,
-        simulatorPreparation: SimulatorPreparationRecord? = nil
+        simulatorPreparation: SimulatorPreparationRecord? = nil,
+        jobBudget: JobBudget? = nil
     ) {
         self.planID = planID
         self.workUnitID = workUnitID
         self.startedAt = startedAt
         self.resolvedDestination = resolvedDestination
         self.scheme = scheme
+        self.schemeSource = schemeSource
         self.testTargets = testTargets
         self.extraTestArguments = extraTestArguments
         self.mutantTimeoutSeconds = mutantTimeoutSeconds
@@ -74,6 +83,7 @@ public struct RunManifest: Codable, Sendable {
         self.configurationHash = configurationHash
         self.resourceSnapshot = resourceSnapshot
         self.simulatorPreparation = simulatorPreparation
+        self.jobBudget = jobBudget
     }
 
     /// `.mutantkit/run-manifest-<workUnitID>.json` — one per work unit, like the

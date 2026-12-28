@@ -437,7 +437,8 @@ extension MutationRunner {
                     run: TestRunResult(
                         status: .infrastructureFailure, summary: nil, command: next.item.artifact.command,
                         resultArtifactPath: nil,
-                        diagnosis: "The batch test adapter no longer conforms to BatchTestable."
+                        diagnosis: "The batch test adapter no longer conforms to BatchTestable.",
+                        cleanupVerified: true
                     ),
                     attribution: .standalone
                 )
@@ -519,6 +520,7 @@ extension MutationRunner {
         let artifact = BuildArtifact(
             productsDirectory: clone,
             productHash: prepared.artifact.productHash,
+            productInventory: prepared.artifact.productInventory,
             xctestrunPath: prepared.artifact.xctestrunPath.map { clone.appendingPathComponent($0.lastPathComponent) },
             command: prepared.artifact.command
         )

@@ -23,7 +23,7 @@ MutantKit introduces small changes (mutants) into your code and checks whether y
 
 * macOS 14+
 * Apple Silicon Mac
-* Swift 6.0+
+* Swift 6.2+
 * A SwiftPM package, or an Xcode project / workspace
 * A working test suite
 
@@ -121,7 +121,7 @@ then analyze the survivors.
 ```
 
 The Claude Code and Codex plugins both point at the same
-`skills/mutantkit/SKILL.md`.
+`plugins/mutantkit/skills/mutantkit/SKILL.md`.
 
 See [docs/agents.md](docs/agents.md) for more on agent integration and manual setup.
 
@@ -160,7 +160,7 @@ MutantKit verifies that a mutation was applied and that it reached the compiled 
 * With `execution.selectCoveringTests`, uses coverage to separate mutations that were actually executed from ones that were never reached
 * Never folds a result it cannot reconcile with its evidence into the ordinary score
 
-> **v1.3.2 (latest release).** SwiftPM and Xcode projects, isolated and schemata execution, CI gating, coverage-based test selection, caching, sharding, and resumable runs. Six operators are enabled by default; more are added as they clear validation — see [Operators](docs/operators.md) and [Supported today](#supported-today) below.
+> **v1.4.0 (latest release).** SwiftPM and Xcode projects, isolated and schemata execution, CI gating, coverage-based test selection, caching, sharding, and resumable runs. Six operators are enabled by default; more are added as they clear validation — see [Operators](docs/operators.md) and [Supported today](#supported-today) below.
 
 ## Reading the results
 
@@ -232,7 +232,7 @@ tar xzf mutantkit-macos-arm64.tar.gz
 
 ### Building from source
 
-Requires Swift 6.0+.
+Requires Swift 6.2+.
 
 ```bash
 git clone https://github.com/juntaki/mutantkit.git
@@ -307,7 +307,7 @@ The Quick Start plugins let an agent drive MutantKit and interpret the results f
 The skill lives in one file, used as the single source of truth by both Claude Code and Codex:
 
 ```text
-skills/mutantkit/SKILL.md
+plugins/mutantkit/skills/mutantkit/SKILL.md
 ```
 
 For an agent, this defines a workflow beyond just running `run`:
@@ -355,7 +355,7 @@ See [docs/agents.md](docs/agents.md) for installing the skill manually, without 
     diff: origin/main
 ```
 
-`mode: ci` runs `doctor → plan → run → gate`. Policy is managed in `mutantkit.yml`.
+`mode: ci` runs `doctor → plan → run → gate`. Policy is managed in `mutantkit.yml`; its `qualityGate` section must set at least one threshold, otherwise the gate step fails (exit `1`) instead of passing a check that could not fail.
 
 ### Using another CI system
 
@@ -379,6 +379,8 @@ mutantkit gate --report report.json \
 ```
 
 You can gate a merge on more than a score threshold — regression against a baseline, and new survivors, too.
+
+At least one threshold is required, from a flag or the `qualityGate` section of `mutantkit.yml`. With none, `gate` exits `1` instead of printing "passed" for a check that could not fail.
 
 ## Investigating and fixing survivors
 
@@ -436,6 +438,8 @@ if index < count { ... }
 if index < count { ... } // mutantkit:disable-line swift.core.relational-operator-replacement
 ```
 
+Only real `//` comments that start with `mutantkit:disable-…` count (not text inside strings or block comments). A malformed directive, trailing text after the operator list, or an unknown operator ID fails `plan` rather than being ignored. Suppressed mutations are removed before the `maxMutants` budget is applied.
+
 Or use a `.mutantkitignore` file:
 
 ```text
@@ -443,13 +447,27 @@ id:mut_a1b2c3d4e5f6a7b8
 operator:swift.core.logical-connector-replacement
 file:Sources/Generated/**
 line:Sources/Foo.swift:42
+lines:Sources/Foo.swift:10-20
+decl:Cart.total
 ```
+
+`lines:` is inclusive and, like `line:`, takes the exact repository-relative path and matches the line a mutation starts on. `decl:` names a type or member: `decl:Cart` covers everything inside `Cart` (extensions too), `decl:total` matches every overload of `total`, and `decl:total(for:)` only that one. It is not tied to a file.
 
 A suppressed mutant stays in `plan.skipped` with a reason:
 
 ```text
 discovered == planned + skipped
 ```
+
+## Planning only chosen mutations
+
+To narrow a plan (for example, part of a `--diff-base` scope), list rules in a file, using the `.mutantkitignore` grammar, and pass it to `plan`:
+
+```bash
+mutantkit plan --diff-base origin/main --include-file include.txt
+```
+
+A mutation is kept if any rule matches; suppression and the budget then apply to what is kept. The rest stay in `plan.skipped` as `notIncluded`, reports show their count, and run history records the score as partial. The path is relative to the project root, and no include file is loaded by default. A file without rules is an error; a rule that matches nothing is warned about.
 
 ## Reports and integrations
 

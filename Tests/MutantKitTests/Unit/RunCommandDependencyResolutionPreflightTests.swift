@@ -1,3 +1,4 @@
+@testable import AppleBuildAdapters
 @testable import CLI
 import Foundation
 @testable import MutationExecution
@@ -22,7 +23,7 @@ import Testing
 /// own style for `resolveTestAdapter`. The real toolchain proof (a genuine
 /// `swift package resolve` writing `Package.resolved` into a pristine
 /// project root, via the actual `SwiftPackageMacOSAdapter`, through this
-/// same dispatch) lives in `SwiftPackageMacOSDependencyResolutionPreflightAcceptanceTests`.
+/// same dispatch) lives in `DependencyResolutionPreflightAcceptanceTests`.
 @Suite("RunCommand: dependency-resolution preflight for confirmation retests")
 struct RunCommandDependencyResolutionPreflightTests {
     private func configuration(retestKilledMutants: Bool) -> Configuration {
@@ -30,14 +31,22 @@ struct RunCommandDependencyResolutionPreflightTests {
     }
 
     private var root: URL {
-        FileManager.default.temporaryDirectory.appendingPathComponent("preflight-root-\(UUID().uuidString)")
+        TestTemp.root.appendingPathComponent("preflight-root-\(UUID().uuidString)")
+    }
+
+    private func context(_ projectRoot: URL, projectPath: String? = nil) -> ResolvedInvocationContext {
+        ResolvedInvocationContext(
+            projectRoot: projectRoot, projectPath: projectPath,
+            detection: ProjectDetection(kind: .swiftPackageMacOS, reason: "test", projectFile: nil),
+            scheme: nil, resolvedDestination: nil
+        )
     }
 
     @Test("retestKilledMutants off: never calls the adapter, even though it conforms")
     func retestKilledMutantsOffNeverCalls() async throws {
         let log = ResolveCallLog()
         try await RunCommand.resolveDependenciesForConfirmationRetestIfNeeded(
-            configuration(retestKilledMutants: false), testAdapter: FakeManifestConfirmationAdapter(log: log), root: root
+            configuration(retestKilledMutants: false), testAdapter: FakeManifestConfirmationAdapter(log: log), context: context(root)
         )
         let calls = await log.calls
         #expect(calls.isEmpty, "must be a no-op when retestKilledMutants is off — the default")
@@ -49,7 +58,7 @@ struct RunCommandDependencyResolutionPreflightTests {
         // dispatch to, exactly like the Xcode backend's own `.xctestrun`-
         // based confirmation, which never needs this at all.
         try await RunCommand.resolveDependenciesForConfirmationRetestIfNeeded(
-            configuration(retestKilledMutants: true), testAdapter: PlainFakeTestAdapter(), root: root
+            configuration(retestKilledMutants: true), testAdapter: PlainFakeTestAdapter(), context: context(root)
         )
     }
 
@@ -58,7 +67,7 @@ struct RunCommandDependencyResolutionPreflightTests {
         let log = ResolveCallLog()
         let projectRoot = root
         try await RunCommand.resolveDependenciesForConfirmationRetestIfNeeded(
-            configuration(retestKilledMutants: true), testAdapter: FakeManifestConfirmationAdapter(log: log), root: projectRoot
+            configuration(retestKilledMutants: true), testAdapter: FakeManifestConfirmationAdapter(log: log), context: context(projectRoot)
         )
         let calls = await log.calls
         #expect(calls == [projectRoot], "must resolve against the tool's own stable project root, never a sandbox")
@@ -78,13 +87,49 @@ struct RunCommandDependencyResolutionPreflightTests {
         let projectRoot = root
         let wrapped = PrioritizingTestAdapter(
             base: FakeManifestConfirmationAdapter(log: log),
-            priorityStore: TestPriorityStore(url: FileManager.default.temporaryDirectory.appendingPathComponent("priority-\(UUID().uuidString).json"))
+            priorityStore: TestPriorityStore(url: TestTemp.root.appendingPathComponent("priority-\(UUID().uuidString).json"))
         )
         try await RunCommand.resolveDependenciesForConfirmationRetestIfNeeded(
-            configuration(retestKilledMutants: true), testAdapter: wrapped, root: projectRoot
+            configuration(retestKilledMutants: true), testAdapter: wrapped, context: context(projectRoot)
         )
         let calls = await log.calls
         #expect(calls == [projectRoot], "must unwrap PrioritizingTestAdapter to reach the real adapter underneath")
+    }
+
+    @Test("A configured nested package is resolved in its own directory, not the repository root")
+    func nestedPackageIsResolvedInItsDirectory() async throws {
+        let log = ResolveCallLog()
+        let projectRoot = root
+        try await RunCommand.resolveDependenciesForConfirmationRetestIfNeeded(
+            configuration(retestKilledMutants: true), testAdapter: FakeManifestConfirmationAdapter(log: log),
+            context: context(projectRoot, projectPath: "Packages/Core")
+        )
+        let calls = await log.calls
+        #expect(calls == [projectRoot.appendingPathComponent("Packages/Core")])
+    }
+
+    @Test("retestKilledMutants: false never resolves — a project with no confirmation retest in its future stays untouched")
+    func noPreflightWhenRetestKilledMutantsIsOff() async throws {
+        let projectDirectory = try DependencyResolutionPreflightAcceptanceTests.stagePristinePackageWithRealDependency()
+        defer { try? FileManager.default.removeItem(at: projectDirectory) }
+
+        let resolvedManifestPath = projectDirectory.appendingPathComponent("Package.resolved")
+        let configuration = Configuration(execution: ExecutionSettings(retestKilledMutants: false))
+        let adapter = SwiftPackageMacOSAdapter(configuration: configuration)
+
+        try await RunCommand.resolveDependenciesForConfirmationRetestIfNeeded(
+            configuration, testAdapter: adapter,
+            context: ResolvedInvocationContext(
+                projectRoot: projectDirectory, projectPath: nil,
+                detection: ProjectDetection(kind: .swiftPackageMacOS, reason: "test", projectFile: nil),
+                scheme: nil, resolvedDestination: nil
+            )
+        )
+
+        #expect(
+            !FileManager.default.fileExists(atPath: resolvedManifestPath.path),
+            "must be a true no-op when nothing downstream could ever trigger a confirmation retest against projectRoot"
+        )
     }
 
     @Test("A resolution failure propagates rather than being silently swallowed")
@@ -93,7 +138,7 @@ struct RunCommandDependencyResolutionPreflightTests {
         await log.scriptFailure()
         await #expect(throws: (any Error).self) {
             try await RunCommand.resolveDependenciesForConfirmationRetestIfNeeded(
-                configuration(retestKilledMutants: true), testAdapter: FakeManifestConfirmationAdapter(log: log), root: root
+                configuration(retestKilledMutants: true), testAdapter: FakeManifestConfirmationAdapter(log: log), context: context(root)
             )
         }
     }

@@ -21,7 +21,7 @@ enum EvidenceArchiveLocator {
                         remedy: "Pass the directory under .mutantkit/evidence/ written for this report's run."
                     )
                 } else {
-                    FileHandle.standardError.write(Data((message + "\n").utf8))
+                    StderrDiagnostics.note(message)
                 }
                 throw ExitCode(MutantKitExit.operationalError)
             }
@@ -42,7 +42,7 @@ enum EvidenceArchiveLocator {
     ) -> MutationVerdictVerifier.VerdictVerificationPolicy? {
         guard let plan,
               let configuration = try? ConfigurationLoader.load(explicitPath: configPath, projectRoot: root),
-              configuration.configurationHash == plan.configurationHash
+              (try? configuration.configurationHash) == plan.configurationHash
         else { return nil }
         return MutationVerdictVerifier.VerdictVerificationPolicy(configuration.execution)
     }

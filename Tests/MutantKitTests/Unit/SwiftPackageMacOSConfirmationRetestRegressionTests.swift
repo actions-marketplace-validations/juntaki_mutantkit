@@ -66,7 +66,7 @@ struct SwiftPackageMacOSConfirmationRetestRegressionTests {
     }
 
     private func stagePackage() throws -> URL {
-        let directory = FileManager.default.temporaryDirectory
+        let directory = TestTemp.root
             .appendingPathComponent("mutantkit-confirm-regression-\(UUID().uuidString)")
         let librarySourcesDirectory = directory.appendingPathComponent("Sources/ConfirmRegressionFixtureLib")
         let testSourcesDirectory = directory.appendingPathComponent("Tests/ConfirmRegressionFixtureLibTests")
@@ -98,7 +98,7 @@ struct SwiftPackageMacOSConfirmationRetestRegressionTests {
         let projectDirectory = try stagePackage()
         defer { try? FileManager.default.removeItem(at: projectDirectory) }
 
-        let scratchRoot = FileManager.default.temporaryDirectory
+        let scratchRoot = TestTemp.root
             .appendingPathComponent("mutantkit-confirm-regression-scratch-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: scratchRoot, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: scratchRoot) }
@@ -114,7 +114,7 @@ struct SwiftPackageMacOSConfirmationRetestRegressionTests {
                 toolVersion: "0.0.0", toolCommitSHA: String(repeating: "0", count: 40), swiftVersion: "6.0", swiftSyntaxVersion: "600.0.0",
                 xcodeVersion: nil
             ),
-            configurationHash: Self.configuration().configurationHash,
+            configurationHash: try Self.configuration().configurationHash,
             sourceFileHashes: [Self.relativePath: ContentHash.of(Self.librarySource)],
             mutations: points, skipped: [], operators: [BoolLiteralInversionOperator.descriptor]
         )

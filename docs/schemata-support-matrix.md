@@ -35,7 +35,7 @@ drift apart; update both together.
 | `swiftPackageMacOS` | XCTest + Swift Testing, mixed in one bundle | host (macOS) | **Supported** | `SchemataSupportedMatrixSwiftPMMacOSAcceptanceTests.mixedFrameworksFullyActivate` |
 | `xcodeProject` | XCTest | iOS Simulator | **Supported** | `SchemataMatrixIOSSimulatorAcceptanceTests.fullyActivatesNoFallback` + `startupHitAndReceiptUUIDMatchOnIOSSimulator` (override) + `ReleaseBundledSchemataXcodeIOSSimulatorAcceptanceTests.xcodeProjectSchemataRunSucceedsFromBundledRuntimeAlone` (bundled release runtime, no override) |
 | `swiftPackageApple` (SwiftPM package for a non-host Apple platform) | XCTest | iOS Simulator | **Unsupported** | `SchemataSupportedMatrixSwiftPackageAppleAcceptanceTests` — pinned, see below |
-| `xcodeWorkspace` | XCTest | iOS Simulator | **Supported** | `SchemataSupportedMatrixXcodeWorkspaceAcceptanceTests.requestingSchemataExecutesAndOnlyUncoveredMutationsFallBack` |
+| `xcodeWorkspace` | XCTest | iOS Simulator | **Supported** | `SchemataSupportedMatrixWorkspaceAcceptanceTests.requestingSchemataExecutesAndOnlyUncoveredMutationsFallBack` |
 
 Swift Testing vs. XCTest is not tested separately for `xcodeProject`: schemata
 activation and evidence collection read the same `.xctestrun`-driven test
@@ -71,6 +71,21 @@ Proof: `SchemataMultiTestTargetAcceptanceTests` runs
 with `execution.strategy: schemata` and requires mutations to run on the shared
 build with no `buildReceiptUnavailable` fallback.
 
+## SwiftPM targets with main-actor default isolation
+
+A target declaring `swiftSettings: [.defaultIsolation(MainActor.self)]`
+(Swift 6.2+) makes every unannotated top-level declaration in it main-actor
+isolated, including the runtime declarations schemata prepends into its
+sources. Those declarations are `nonisolated`, so the generated descriptor
+initializer and mutated call sites in `nonisolated` code can still call them,
+and the target runs on the shared schemata build like any other.
+
+Proof: `SchemataMainActorDefaultIsolationAcceptanceTests` runs
+`Fixtures/MainActorDefaultPackage` (one candidate in main-actor code, two in a
+`nonisolated` function) with `execution.strategy: schemata` and requires every
+planned mutation to run in schemata mode with zero fallback, naming the exact
+mutants expected to live and die.
+
 ## Why the two unsupported rows are unsupported
 
 **`swiftPackageApple` + iOS Simulator.** This project kind resolves its
@@ -102,7 +117,7 @@ Also exercised on macOS (native destination) against RxSwift's `Rx.xcworkspace`.
 
 A `schemata`-requested run against a *supported* configuration can still
 report individual mutations falling back to isolated — this is expected,
-correct behavior, not a defect, in two cases:
+correct behavior, not a defect, in these cases:
 
 - A candidate the run's own shared baseline coverage already proves is
   never reached (`SchemataMutationRunner.SchemataFallbackReason
@@ -114,6 +129,12 @@ correct behavior, not a defect, in two cases:
   `buildReceiptUnavailable`) removes that chunk's mutations from schemata's
   fast path for that run, but never removes them from the report — they
   still get a real isolated verdict.
+- A mutation compiled into more than one target where no target killed it
+  and at least one target's result cannot be scored (for example an
+  infrastructure failure, a flaky result or an unconfirmed timeout) is re-run
+  once in isolated mode as a whole (`multiTargetUnscorablePlacement`). A
+  survivor in one target is never reported while another target's result
+  is untrustworthy; a kill in any target still counts as killed.
 
 The **Supported** rows above were specifically verified against fixtures
 where every discovered candidate is fully covered by a dedicated test, so a

@@ -118,19 +118,29 @@ struct MutationConfirmationCoordinator: Sendable {
     /// of it: a confirmation is meant to reproduce the original observation,
     /// not test a different, wider or narrower, slice of the suite than the
     /// one that produced the verdict being confirmed.
-    func runMutantTests(
+    func runMutantTestsUnguarded(
         _ point: MutationPoint,
         artifact: BuildArtifact,
         in sandbox: URL,
         timeoutSeconds: Double,
         selectedTests: Set<TestIdentifier>?
     ) async throws -> TestRunResult {
-        if let selecting = selectingTest {
-            return try await selecting.runMutant(
+        // Nothing new is launched once the run is aborting on an unverified
+        // cleanup; the caller records this as a launch failure, which is
+        // never persisted or reported.
+        try RunContainmentMonitor.current?.throwIfAborted()
+        let run: TestRunResult = if let selecting = selectingTest {
+            try await selecting.runMutant(
                 point, artifact: artifact, in: sandbox, timeoutSeconds: timeoutSeconds, selectedTests: selectedTests
             )
+        } else {
+            try await test.runMutant(point, artifact: artifact, in: sandbox, timeoutSeconds: timeoutSeconds)
         }
-        return try await test.runMutant(point, artifact: artifact, in: sandbox, timeoutSeconds: timeoutSeconds)
+        // Every isolated primary and confirmation run passes through here,
+        // so an unverified cleanup trips the run-level abort before
+        // anything is decided from this result.
+        RunContainmentMonitor.current?.observe(run)
+        return run.recordingRunLimit(timeoutSeconds)
     }
 
     /// Retries a failed mutant's own test in its independent
@@ -188,7 +198,7 @@ struct MutationConfirmationCoordinator: Sendable {
         TestRunResult(
             status: .infrastructureFailure, summary: nil,
             command: CommandRecord(executable: "", arguments: [], workingDirectory: ""),
-            resultArtifactPath: nil, diagnosis: diagnosis
+            resultArtifactPath: nil, diagnosis: diagnosis, cleanupVerified: true
         )
     }
 
@@ -225,13 +235,16 @@ struct MutationConfirmationCoordinator: Sendable {
             // routed to its own dedicated method instead of the ordinary
             // `runMutant` path every other adapter still uses unchanged.
             if let manifestDependent = manifestDependentTest {
+                try RunContainmentMonitor.current?.throwIfAborted()
                 confirmingRun = try await manifestDependent.runConfirmationRetest(
                     point, packageRoot: projectRoot, productsScratchRoot: sandbox,
                     timeoutSeconds: timeoutSeconds, selectedTests: selectedTests
                 )
+                RunContainmentMonitor.current?.observe(confirmingRun)
             } else {
                 confirmingRun = try await runMutantTests(
-                    point, artifact: artifact, in: sandbox, timeoutSeconds: timeoutSeconds, selectedTests: selectedTests
+                    point, artifact: artifact, in: sandbox, timeoutSeconds: timeoutSeconds, selectedTests: selectedTests,
+                    narrowedLimitGuard: baseline
                 )
             }
         } catch {
@@ -262,17 +275,14 @@ struct MutationConfirmationCoordinator: Sendable {
     ///
     /// Returns both the raw `ConfirmationObservation` (what the verifier
     /// actually judges) and the `CrashConfirmation` display evidence
-    /// (`crashedAgain` computed the identical way the verifier's own
-    /// `confirmCrash` derives it — a real crash, with the identical,
-    /// normalized diagnosis text) — kept in sync deliberately, not by
-    /// sharing code across the module boundary between `MutationExecution`
-    /// and `MutationModel`.
+    /// (`crashedAgain` by `TestRunResult.reproducesCrash`, the verifier's own rule).
     func confirmCrashKill(
         _ point: MutationPoint,
         baseline: MutationRunner.BaselineContext,
         selectedTests: Set<TestIdentifier>?,
-        originalDiagnosis: String
+        original: TestRunResult
     ) async -> (observation: ConfirmationObservation, evidence: CrashConfirmation) {
+        let originalDiagnosis = original.diagnosis
         func unconfirmed(_ diagnosis: String) -> (ConfirmationObservation, CrashConfirmation) {
             (
                 ConfirmationObservation(kind: .crash, run: infrastructureFailureRun(diagnosis), originalDiagnosis: originalDiagnosis),
@@ -282,6 +292,10 @@ struct MutationConfirmationCoordinator: Sendable {
 
         let sandbox: Sandbox
         do {
+            // An unverified primary has already tripped the monitor in
+            // `runMutantTests`; no rebuild may start next to a possible
+            // stray. Checked again right before the build below.
+            try RunContainmentMonitor.current?.throwIfAborted()
             sandbox = try await acquireConfirmationSandbox(point, label: "crash-confirm")
         } catch {
             return unconfirmed("No confirmation sandbox could be created: \(error)")
@@ -305,6 +319,7 @@ struct MutationConfirmationCoordinator: Sendable {
 
         let artifact: BuildArtifact
         do {
+            try RunContainmentMonitor.current?.throwIfAborted()
             artifact = try await build.buildMutant(applied, in: sandbox.workspaceRoot)
         } catch {
             await disposeConfirmationSandbox(sandbox, for: point)
@@ -320,7 +335,7 @@ struct MutationConfirmationCoordinator: Sendable {
                 // `selectedTests`, never recomputed independently or widened
                 // to the whole suite.
                 timeoutSeconds: baseline.timeouts.mutantLimitSeconds(selectedTests: selectedTests),
-                selectedTests: selectedTests
+                selectedTests: selectedTests, narrowedLimitGuard: baseline
             )
         } catch {
             await disposeConfirmationSandbox(sandbox, for: point)
@@ -329,9 +344,7 @@ struct MutationConfirmationCoordinator: Sendable {
 
         await disposeConfirmationSandbox(sandbox, for: point)
 
-        let normalizedOriginal = originalDiagnosis.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalizedConfirming = confirmingRun.diagnosis.trimmingCharacters(in: .whitespacesAndNewlines)
-        let crashedAgain = confirmingRun.status == .crashed && normalizedOriginal == normalizedConfirming
+        let crashedAgain = confirmingRun.reproducesCrash(of: original)
 
         return (
             ConfirmationObservation(kind: .crash, run: confirmingRun, originalDiagnosis: originalDiagnosis),
@@ -433,7 +446,7 @@ struct MutationConfirmationCoordinator: Sendable {
                 // `selectedTests`, never recomputed independently or widened
                 // to the whole suite.
                 timeoutSeconds: baseline.timeouts.mutantLimitSeconds(selectedTests: selectedTests),
-                selectedTests: selectedTests
+                selectedTests: selectedTests, narrowedLimitGuard: baseline
             )
         } catch {
             if let innerConfirmationSandbox { try? await workspaces.destroyProductsClone(at: innerConfirmationSandbox) }
@@ -442,7 +455,8 @@ struct MutationConfirmationCoordinator: Sendable {
         }
 
         let confirmingActivation = MutationEvidenceAssembler.activationEvidence(
-            mutantHash: artifact.productHash, baselineHash: baseline.productHash
+            mutantHash: artifact.productHash, mutantInventory: artifact.productInventory,
+            baselineHash: baseline.productHash, baselineInventory: baseline.productInventory
         )
         let confirmingActivationProven = confirmingActivation?.provesActivation ?? false
         var observations: [ConfirmationObservation] = [
@@ -474,7 +488,7 @@ struct MutationConfirmationCoordinator: Sendable {
         if policy.confirmCrashKills, wasBatchAttributed,
            confirmingRun.status == .crashed, confirmingActivationProven {
             let (crashObservation, crashEvidence) = await confirmCrashKill(
-                point, baseline: baseline, selectedTests: selectedTests, originalDiagnosis: confirmingRun.diagnosis
+                point, baseline: baseline, selectedTests: selectedTests, original: confirmingRun
             )
             observations.append(crashObservation)
             crashConfirmationEvidence = crashEvidence
@@ -525,6 +539,7 @@ struct MutationConfirmationCoordinator: Sendable {
         let relocatedArtifact = BuildArtifact(
             productsDirectory: innerConfirmationSandbox,
             productHash: request.artifact.productHash,
+            productInventory: request.artifact.productInventory,
             xctestrunPath: request.artifact.xctestrunPath.map { innerConfirmationSandbox.appendingPathComponent($0.lastPathComponent) },
             command: request.artifact.command
         )
@@ -556,6 +571,10 @@ extension MutationConfirmationCoordinator {
     ) async -> Result<TimeoutConfirmationRebuild, TimeoutConfirmationRebuildFailure> {
         let sandbox: Sandbox
         do {
+            // An unverified primary has already tripped the monitor in
+            // `runMutantTests`; no rebuild may start next to a possible
+            // stray. Checked again right before the build below.
+            try RunContainmentMonitor.current?.throwIfAborted()
             sandbox = try await acquireConfirmationSandbox(point, label: "timeout-confirm")
         } catch {
             return .failure(.init(diagnosis: "No confirmation sandbox could be created: \(error)"))
@@ -578,6 +597,7 @@ extension MutationConfirmationCoordinator {
         }
 
         do {
+            try RunContainmentMonitor.current?.throwIfAborted()
             let artifact = try await build.buildMutant(applied, in: sandbox.workspaceRoot)
             return .success(TimeoutConfirmationRebuild(sandbox: sandbox, artifact: artifact))
         } catch {

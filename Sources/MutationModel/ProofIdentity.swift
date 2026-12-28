@@ -1,4 +1,4 @@
-import CryptoKit
+import Crypto
 import Foundation
 
 /// A strong identity type backed by fixed-length lowercase hex — never a raw
@@ -62,7 +62,7 @@ public struct SHA256Digest: HexIdentity {
     }
 
     public static func of(_ data: Data) -> SHA256Digest {
-        let digest = CryptoKit.SHA256.hash(data: data)
+        let digest = SHA256.hash(data: data)
         let hex = digest.map { String(format: "%02x", $0) }.joined()
         guard let value = SHA256Digest(rawValue: hex) else {
             preconditionFailure("a SHA-256 digest formatted as 64 lowercase hex characters must always validate")
@@ -132,7 +132,7 @@ public struct CompilationUnitID: HexIdentity {
 
     /// Derives a `CompilationUnitID` from every input that determines which
     /// compilation unit a generated call site belongs to. An explicit,
-    /// ordered, delimited string (mirroring `MutationID.compute`'s own
+    /// ordered, delimited string (mirroring `MutationIdentityVersion.deriveID`'s own
     /// reasoning) keeps the hash inputs auditable: a reader can reconstruct
     /// the preimage by hand rather than trust an opaque combination.
     public static func derive(

@@ -6,7 +6,7 @@
 #   signing), no Homebrew, no repo checkout required beyond this action
 #   itself, and adds it to PATH. A consumer who only ever wrote
 #
-#     - uses: juntaki/mutantkit@v1.3.2
+#     - uses: juntaki/mutantkit@v1.4.0
 #
 #   for the binary keeps getting exactly that after adopting this version.
 #   An earlier design made `install -> doctor -> plan -> run -> gate`
@@ -19,7 +19,7 @@
 #   baseline for gate's regression checks, a job summary, and a report
 #   artifact upload:
 #
-#     - uses: juntaki/mutantkit@v1.3.2
+#     - uses: juntaki/mutantkit@v1.4.0
 #       with:
 #         mode: ci
 #         diff: origin/main   # optional — see README "CI" section
@@ -64,7 +64,7 @@ inputs:
 
   version:
     description: >-
-      MutantKit release to install, e.g. "v1.3.2", or the literal "latest".
+      MutantKit release to install, e.g. "v1.4.0", or the literal "latest".
       Always wins when set, including the literal "latest" typed out loud.
       Left unset (the default), the resolution is: if this action itself was
       invoked at a release-tag ref (`uses: juntaki/mutantkit@vX.Y.Z`), that
@@ -356,7 +356,7 @@ runs:
     # Scripts/action/orchestrate-ci.sh for the full script and its own
     # extensive doc comments — this step's only job is threading the
     # already-resolved absolute paths into it as env vars. This step's own
-    # exit code is `mutantkit gate`'s (see orchestrate-ci.sh's own tail) and
+    # exit code is `run`'s if it failed, else `mutantkit gate`'s (see orchestrate-ci.sh's own tail) and
     # is this job's authoritative pass/fail signal: nothing after this step
     # recomputes or overrides it.
     - name: Run mutantkit (doctor, plan, run, gate)
@@ -383,6 +383,9 @@ runs:
       shell: bash
       env:
         PROJECT_ROOT: ${{ steps.resolve-paths.outputs.project-root }}
+        # The run step's own outcome is the verdict the job fails on; the
+        # summary must agree with it, never with gate-result.json alone.
+        MUTANTKIT_RUN_STEP_OUTCOME: ${{ steps.run-mutantkit.outcome }}
       run: |
         set -euo pipefail
         "${{ github.action_path }}/Scripts/action/summarize-gate.sh" \

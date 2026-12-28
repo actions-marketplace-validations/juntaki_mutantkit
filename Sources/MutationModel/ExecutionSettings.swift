@@ -269,7 +269,7 @@ public struct ExecutionSettings: Codable, Sendable, Hashable {
     /// base device and the run's own `.mutantkit` sandboxes already use —
     /// real pressure a disk-exhaustion incident during that same
     /// benchmarking actually hit. `releaseWorkerPool` deletes every clone
-    /// it created once a run ends (and `cleanupOrphanClones` sweeps any a
+    /// it created once a run ends (and `recoverAbandonedClones` sweeps any a
     /// killed prior run left behind, on the next run that provisions a
     /// pool), so this cost does not accumulate run-over-run on its own —
     /// but `~/Library/Developer/CoreSimulator/Devices` (every simulator's
@@ -314,76 +314,32 @@ public struct ExecutionSettings: Codable, Sendable, Hashable {
     /// shared-locked and waits for the owner) -- concurrent access to a
     /// shared module cache is a case Clang's own module system is designed
     /// to make safe, not an assumption this flag rests on unverified.
-    /// `WorkspaceManager.init` wipes any pre-existing cache at this
-    /// directory before every process that touches this scratch root runs
-    /// a single build, so a cache from a previous invocation -- built by a
-    /// possibly different toolchain -- is never reused stale; see that
-    /// type's own doc comment.
+    /// The directory is private to one run: each `mutantkit` process creates
+    /// its own, named by a real toolchain fingerprint plus a per-run token
+    /// (`<scratch>/.module-cache-<fingerprint>-<run>/g<generation>`), so no
+    /// cache is ever reused across invocations (a cache built by a different
+    /// toolchain can never be read) and a concurrent invocation -- another
+    /// destination of the same project included -- never shares, resets or
+    /// deletes it. The run holds an OS lock on its directory while alive; a
+    /// later run removes directories whose owner has exited and never one
+    /// whose owner is alive. See `SharedModuleCacheNamespace`.
     ///
-    /// The directory itself is now namespaced by a real toolchain
-    /// fingerprint -- see
-    /// `SharedModuleCacheFingerprint`/`SharedModuleCacheNamespace` -- as a
-    /// second, independent layer on top of the wipe above. That wipe is
-    /// `try?`-guarded best-effort (a permission-denied or file-busy removal
-    /// is silently swallowed, not surfaced) and only ever runs once, at
-    /// construction; namespacing by fingerprint means a toolchain change
-    /// can never collide with an old cache's own contents even when that
-    /// wipe silently fails, because a different toolchain resolves to a
-    /// different directory outright -- there is no shared name left for a
-    /// stale entry to survive under. A build whose shared cache directory
-    /// fails for cache-implicated reasons (evidence-based, not a blanket
-    /// retry -- see `SwiftPackageMacOSAdapter
-    /// .isLikelySharedModuleCacheCorruption`) also gets one automatic
-    /// delete-and-retry against a fresh, empty cache before the build is
-    /// reported as a real failure.
+    /// A build whose cache directory fails for cache-implicated reasons
+    /// (evidence-based, not a blanket retry -- see `SwiftPackageMacOSAdapter
+    /// .isLikelySharedModuleCacheCorruption`) gets one automatic retry
+    /// against the next, empty generation directory; the failed generation
+    /// is left in place (other in-process builds may still read it) and
+    /// removed with the rest of the run's directory by a later run. When no
+    /// generation is left the original failure is reported.
     ///
-    /// Isolated-backend, `SwiftPackageMacOSAdapter` only for now
-    /// (`buildBaseline`/`buildMutant`, never `buildSchemataChunk`): the
-    /// safety case above was only checked against that adapter's build
-    /// shape.  Activation evidence is unaffected -- the same research
+    /// `SwiftPackageMacOSAdapter` only for now
+    /// (`buildBaseline`/`buildMutant` and `buildSchemataChunk`, with the
+    /// same recovery): a lowered chunk imports no module the baseline did
+    /// not warm, and its runtime archive is linked, not imported.  Activation evidence is unaffected -- the same research
     /// reproduced `otool -s`'s `MachOCodeHash`-relevant sections
     /// byte-identical between a private-cache and an external-cache build
     /// of the same source at equal-length paths, now pinned as
     /// `SharedModuleCacheActivationEvidenceTests`.
-    ///
-    /// **Known limitation: not safe across concurrent runs on the same
-    /// project with different destinations -- unchanged by the fingerprint
-    /// namespacing above.** `WorkspaceManager.init`'s wipe is unconditional
-    /// and keyed only on `scratchRoot` (`<projectRoot>/.mutantkit`, stable
-    /// across runs, not per-run), while `RunIsolationLock` is keyed on
-    /// `(projectRoot, destination)`, not on the module-cache path itself.
-    /// Two concurrent `mutantkit run` invocations against the *same*
-    /// project but *different* destinations therefore do not contend for
-    /// the same lock, and the second one's constructor can wipe this cache
-    /// out from under the first one's in-flight build. Namespacing by
-    /// toolchain fingerprint does not fix this: both processes share the
-    /// identical toolchain and therefore resolve the identical
-    /// fingerprinted directory, and `SharedModuleCacheNamespace`'s own
-    /// once-per-scratch-root reset is tracked in-process, so a *second*
-    /// process's first resolution still cannot see the *first* process's
-    /// already-completed reset and can still race it -- this closes the
-    /// toolchain-*version* collision, not the concurrent-process one,
-    /// which would need a cross-process lock (like `RunIsolationLock`
-    /// itself) keyed on the cache path to fix. Do not enable this flag for
-    /// a CI setup that runs multiple concurrent destinations against one
-    /// project/scratch root; it is safe for the common case of one
-    /// destination per project run.
-    ///
-    /// One half of that missing cross-process lock now exists:
-    /// `SharedModuleCacheNamespace.forceRemove(_:)` -- the corruption-
-    /// recovery delete `SwiftPackageMacOSAdapter.buildWithSharedCacheRecovery`
-    /// falls back to -- refuses to delete a cache path unless this process
-    /// itself won the exact `RunIsolationLock`-keyed-on-the-cache-path claim
-    /// this paragraph originally called for, so a *second* concurrent
-    /// process's corruption-recovery retry can no longer delete a directory
-    /// the *first* process's build is still actively using. The reset-at-
-    /// first-resolution race described above is a different code path
-    /// (`WorkspaceManager.init`'s own wipe, and `SharedModuleCacheNamespace
-    /// .moduleCachePath(scratchRoot:workingDirectory:)`'s once-per-scratch-
-    /// root reset) and is not covered by that claim -- both still run
-    /// unconditionally on first use, regardless of whether the claim was
-    /// won -- so the limitation above still holds for that path, and the
-    /// same guidance (one destination per project run) still applies.
     public var sharedModuleCache: Bool
     /// Builds a one-time index, per `WorkspaceManager` instance (so once
     /// per run, not once per sandbox), of which directories under
@@ -494,6 +450,16 @@ public struct ExecutionSettings: Codable, Sendable, Hashable {
     /// each costs a process start. Only the SwiftPM macOS adapter reads it;
     /// other adapters attribute per test regardless.
     public var coverageGranularity: CoverageGranularity
+    /// How many measurement runs the one-time per-test coverage pass may have in flight at once
+    /// (`nil`, the default, is half the host's processors, from one to eight).
+    ///
+    /// Each extra run works on its own clone of the build products, so runs never share coverage
+    /// output, and the pass attributes exactly what the serial pass would. What changes is load:
+    /// a test whose result depends on timing can fail under it. Such a test is handled as it
+    /// always is, retried once and, if it still cannot be proven, included in every mutant's
+    /// selection, so a higher number can make the later mutant runs slower but never wrong.
+    /// Only the SwiftPM macOS adapter reads it.
+    public var coverageWorkers: Int?
 
     public init(
         profile: ExecutionProfile = .reference,
@@ -514,7 +480,8 @@ public struct ExecutionSettings: Codable, Sendable, Hashable {
         sharedModuleCache: Bool = false,
         cleanSubtreeCloning: Bool = false,
         profileCoverageSkip: Bool = false,
-        coverageGranularity: CoverageGranularity = .test
+        coverageGranularity: CoverageGranularity = .test,
+        coverageWorkers: Int? = nil
     ) {
         self.profile = profile
         self.strategy = strategy
@@ -535,38 +502,37 @@ public struct ExecutionSettings: Codable, Sendable, Hashable {
         self.cleanSubtreeCloning = cleanSubtreeCloning
         self.profileCoverageSkip = profileCoverageSkip
         self.coverageGranularity = coverageGranularity
+        self.coverageWorkers = coverageWorkers
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        profile = try container.decodeIfPresent(ExecutionProfile.self, forKey: .profile) ?? .reference
-        strategy = try container.decodeIfPresent(ExecutionMode.self, forKey: .strategy) ?? .isolated
-        // `workers: auto` is friendlier YAML than omitting the key, so accept it.
-        if let count = try? container.decodeIfPresent(Int.self, forKey: .workers) {
-            workers = count
-        } else {
-            workers = nil
-        }
+        profile = try container.decodeNonNullIfPresent(ExecutionProfile.self, forKey: .profile) ?? .reference
+        strategy = try container.decodeNonNullIfPresent(ExecutionMode.self, forKey: .strategy) ?? .isolated
+        // Absent, null and the literal `auto` mean "choose for me"; any other
+        // value that is not an integer is a user error, not a request for auto.
+        workers = try Self.decodeWorkers(container)
         budget = try container.decodeIfPresent(BudgetSettings.self, forKey: .budget) ?? BudgetSettings()
         diffBase = try container.decodeIfPresent(String.self, forKey: .diffBase)
-        measureCoverage = try container.decodeIfPresent(Bool.self, forKey: .measureCoverage) ?? false
-        retestKilledMutants = try container.decodeIfPresent(Bool.self, forKey: .retestKilledMutants) ?? false
-        confirmCrashKills = try container.decodeIfPresent(Bool.self, forKey: .confirmCrashKills) ?? true
-        confirmTimedOutMutants = try container.decodeIfPresent(Bool.self, forKey: .confirmTimedOutMutants) ?? true
-        selectCoveringTests = try container.decodeIfPresent(Bool.self, forKey: .selectCoveringTests) ?? false
-        incrementalBuild = try container.decodeIfPresent(Bool.self, forKey: .incrementalBuild) ?? false
-        earlyAbortSelectedTests = try container.decodeIfPresent(Bool.self, forKey: .earlyAbortSelectedTests) ?? false
+        measureCoverage = try container.decodeNonNullIfPresent(Bool.self, forKey: .measureCoverage) ?? false
+        retestKilledMutants = try container.decodeNonNullIfPresent(Bool.self, forKey: .retestKilledMutants) ?? false
+        confirmCrashKills = try container.decodeNonNullIfPresent(Bool.self, forKey: .confirmCrashKills) ?? true
+        confirmTimedOutMutants = try container.decodeNonNullIfPresent(Bool.self, forKey: .confirmTimedOutMutants) ?? true
+        selectCoveringTests = try container.decodeNonNullIfPresent(Bool.self, forKey: .selectCoveringTests) ?? false
+        incrementalBuild = try container.decodeNonNullIfPresent(Bool.self, forKey: .incrementalBuild) ?? false
+        earlyAbortSelectedTests = try container.decodeNonNullIfPresent(Bool.self, forKey: .earlyAbortSelectedTests) ?? false
         testBatchSize = try container.decodeIfPresent(Int.self, forKey: .testBatchSize)
-        noOpCanarySampleRate = try container.decodeIfPresent(Double.self, forKey: .noOpCanarySampleRate) ?? 0
-        simulatorPool = try container.decodeIfPresent(Bool.self, forKey: .simulatorPool) ?? false
-        sharedModuleCache = try container.decodeIfPresent(Bool.self, forKey: .sharedModuleCache) ?? false
-        cleanSubtreeCloning = try container.decodeIfPresent(Bool.self, forKey: .cleanSubtreeCloning) ?? false
-        profileCoverageSkip = try container.decodeIfPresent(Bool.self, forKey: .profileCoverageSkip) ?? false
-        coverageGranularity = try container.decodeIfPresent(CoverageGranularity.self, forKey: .coverageGranularity) ?? .test
+        noOpCanarySampleRate = try container.decodeNonNullIfPresent(Double.self, forKey: .noOpCanarySampleRate) ?? 0
+        simulatorPool = try container.decodeNonNullIfPresent(Bool.self, forKey: .simulatorPool) ?? false
+        sharedModuleCache = try container.decodeNonNullIfPresent(Bool.self, forKey: .sharedModuleCache) ?? false
+        cleanSubtreeCloning = try container.decodeNonNullIfPresent(Bool.self, forKey: .cleanSubtreeCloning) ?? false
+        profileCoverageSkip = try container.decodeNonNullIfPresent(Bool.self, forKey: .profileCoverageSkip) ?? false
+        coverageGranularity = try container.decodeNonNullIfPresent(CoverageGranularity.self, forKey: .coverageGranularity) ?? .test
+        coverageWorkers = try container.decodeIfPresent(Int.self, forKey: .coverageWorkers)
     }
 
     /// Every key is encoded as the synthesized conformance would, except
-    /// `coverageGranularity`, which is written only when it is not the default.
+    /// `coverageGranularity` and `coverageWorkers`, which are written only when they are not the default.
     /// `Configuration.configurationHash` hashes this encoding, so a new key written
     /// unconditionally would change the hash of every existing configuration and
     /// make every plan made before it look stale.
@@ -593,6 +559,20 @@ public struct ExecutionSettings: Codable, Sendable, Hashable {
         if coverageGranularity != .test {
             try container.encode(coverageGranularity, forKey: .coverageGranularity)
         }
+        try container.encodeIfPresent(coverageWorkers, forKey: .coverageWorkers)
+    }
+
+    private static func decodeWorkers(_ container: KeyedDecodingContainer<CodingKeys>) throws -> Int? {
+        guard container.contains(.workers), try !container.decodeNil(forKey: .workers) else { return nil }
+        if let count = try? container.decode(Int.self, forKey: .workers) { return count }
+        let text = try container.decode(String.self, forKey: .workers)
+        guard text == "auto" else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .workers, in: container,
+                debugDescription: "workers must be an integer or \"auto\", found \"\(text)\""
+            )
+        }
+        return nil
     }
 
     enum CodingKeys: String, CodingKey {
@@ -600,11 +580,39 @@ public struct ExecutionSettings: Codable, Sendable, Hashable {
         case confirmCrashKills, confirmTimedOutMutants, selectCoveringTests, incrementalBuild
         case earlyAbortSelectedTests, testBatchSize, noOpCanarySampleRate, simulatorPool
         case sharedModuleCache, cleanSubtreeCloning, profileCoverageSkip, coverageGranularity
+        case coverageWorkers
     }
 
-    public func resolvedWorkerCount() -> Int {
+    public func resolvedWorkerCount(cores: Int = ProcessInfo.processInfo.activeProcessorCount) -> Int {
+        if let workers { return workers }
         // Builds are the bottleneck and they are themselves parallel; more
-        // workers than half the cores mostly buys contention.
-        workers ?? max(1, ProcessInfo.processInfo.activeProcessorCount / 2)
+        // workers than half the cores mostly buys contention. A schemata run is compile-bound by its
+        // chunk builds, which stop scaling with `-j` well before the cores run out and then fight over
+        // them: measured on 16 vCPU (80 mutants, the same plan), total wall clock was 1835 s with one
+        // worker, 1375 s with two, 1606 s with four, 2112 s with eight (the old default) and 2967 s
+        // with sixteen. Two is one worker per eight cores, which keeps every build at eight or more jobs.
+        return strategy == .schemata ? max(1, cores / Self.coresPerSchemataWorker) : max(1, cores / 2)
+    }
+
+    /// How many per-test coverage measurements run at once: the configured `coverageWorkers`, else half the host's
+    /// processors, between one and eight. Each runs a whole test process; measured on a 16-processor Linux host the
+    /// coverage phase took 205, 185, 166 and 172 s with 4, 6, 8 and 12 workers, so eight is where more stop paying.
+    public func resolvedCoverageWorkerCount(cores: Int = ProcessInfo.processInfo.activeProcessorCount) -> Int {
+        coverageWorkers ?? min(8, max(1, cores / 2))
+    }
+
+    /// Cores each default schemata worker is given (see `resolvedWorkerCount`).
+    static let coresPerSchemataWorker = 8
+
+    /// How many isolated fallbacks of a hybrid run build and test at once: the configured workers, but never more
+    /// than one per `coresPerSchemataWorker` cores. With `incrementalBuild` each lane is a persistent sandbox whose
+    /// first build is cold and every later one incremental, so an extra lane only repeats the cold build beside the
+    /// others; without it every mutant builds cold and the bound just keeps each build at that many jobs. Either
+    /// way a lane's whole-suite test runs stretch every sibling's, which is how a verdict would come to depend on
+    /// how many siblings the pass scheduled itself.
+    /// Measured with `incrementalBuild` on 16 vCPU (80 mutants, 6 fallbacks, 1.4 s of tests): the phase took
+    /// 183 s with one worker, 183 s with two, 281 s with four and 314 s with eight.
+    public func fallbackWorkerCount(cores: Int = ProcessInfo.processInfo.activeProcessorCount) -> Int {
+        min(resolvedWorkerCount(cores: cores), max(1, cores / Self.coresPerSchemataWorker))
     }
 }

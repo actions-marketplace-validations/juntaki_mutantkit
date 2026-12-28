@@ -27,7 +27,7 @@ struct MutationRunnerTimeoutConfirmationTests {
     )
 
     private static func makeTempDir(prefix: String) -> URL {
-        FileManager.default.temporaryDirectory.appendingPathComponent("\(prefix)-\(UUID().uuidString)")
+        TestTemp.root.appendingPathComponent("\(prefix)-\(UUID().uuidString)")
     }
 
     private func writeSingleMutantProject() throws {
@@ -419,10 +419,12 @@ private actor ScriptedTestAdapter: TestAdapter {
         let status = remaining.removeFirst()
         let isBatchAttributed = isFirstResponse && status == .timedOut && isFirstTimeoutBatchAttributed
         isFirstResponse = false
-        return Self.result(status, isBatchAttributedTimeout: isBatchAttributed)
+        return Self.result(status, isBatchAttributedTimeout: isBatchAttributed, timeoutSeconds: timeoutSeconds)
     }
 
-    private static func result(_ status: TestRunStatus, isBatchAttributedTimeout: Bool = false) -> TestRunResult {
+    private static func result(
+        _ status: TestRunStatus, isBatchAttributedTimeout: Bool = false, timeoutSeconds: Double = 30
+    ) -> TestRunResult {
         TestRunResult(
             status: status,
             summary: status == .failed
@@ -433,7 +435,8 @@ private actor ScriptedTestAdapter: TestAdapter {
             command: CommandRecord(executable: "swift", arguments: ["test"], workingDirectory: "/t"),
             resultArtifactPath: nil,
             diagnosis: "scripted \(status.rawValue)",
-            isBatchAttributedTimeout: isBatchAttributedTimeout
+            isBatchAttributedTimeout: isBatchAttributedTimeout,
+            timeoutLimitSeconds: timeoutSeconds
         )
     }
 }

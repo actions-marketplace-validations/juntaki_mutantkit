@@ -49,6 +49,7 @@ public enum SharedBaselineEstablisher {
         configuration: Configuration,
         projectRoot: URL,
         coverageCache: CoverageCacheSelection = .none,
+        coverageScope: Set<String>?,
         operationalIssues: OperationalIssueLog? = nil,
         workspaces: WorkspaceManager? = nil
     ) async -> Outcome {
@@ -56,8 +57,10 @@ public enum SharedBaselineEstablisher {
         let timeouts = TimeoutController(settings: configuration.timeouts)
 
         let artifact: BuildArtifact
+        let buildSpanStart = GateTimingRecorder.shared.now()
         do {
             artifact = try await build.buildBaseline(in: sandbox)
+            await GateTimingRecorder.shared.record("baseline.build", start: buildSpanStart)
         } catch let failure as BuildFailure {
             return .failed(
                 record: unusableBaseline(startedAt: started),
@@ -74,9 +77,18 @@ public enum SharedBaselineEstablisher {
         let control = await BaselineControlSource.establish(configuration.execution, from: artifact, workspaces: workspaces, test: test)
 
         let testStarted = Date()
+        let testSpanStart = GateTimingRecorder.shared.now()
         let run: TestRunResult
         do {
+            // No baseline test after a build that tripped the run-level abort.
+            try RunContainmentMonitor.current?.throwIfAborted()
             run = try await test.runBaseline(artifact, in: sandbox, timeoutSeconds: timeouts.baselineLimitSeconds)
+            // Nothing more is launched once the baseline has tripped the
+            // monitor, including the coverage pass below; the engine checks
+            // the monitor right after this returns and aborts the run before
+            // either portion.
+            RunContainmentMonitor.current?.observe(run)
+            try RunContainmentMonitor.current?.throwIfAborted()
         } catch {
             await control?.teardown()
             return .failed(
@@ -89,6 +101,7 @@ public enum SharedBaselineEstablisher {
         // comment for why (simulator boot/install/launch dwarfs the
         // assertions' own reported time on a small suite).
         let testDuration = Date().timeIntervalSince(testStarted)
+        await GateTimingRecorder.shared.record("baseline.test", start: testSpanStart)
 
         let record = BaselineRecord(
             passed: run.status == .passed,
@@ -110,13 +123,15 @@ public enum SharedBaselineEstablisher {
         // `MutationRunner.establishBaseline` -- see
         // `BaselineCoverageMeasurement`'s own doc comment for why this
         // particular step must not have two copies.
+        let coverageSpanStart = GateTimingRecorder.shared.now()
         let measured = await BaselineCoverageMeasurement(
             configuration: configuration, cache: coverageCache.cache, cacheKey: coverageCache.key,
-            operationalIssues: operationalIssues
+            scope: coverageScope, operationalIssues: operationalIssues
         ).measure(
             with: test, against: artifact, in: sandbox, projectRoot: projectRoot,
-            timeoutSeconds: timeouts.baselineLimitSeconds
+            timeoutSeconds: timeouts.baselineLimitSeconds, baselineTestDurations: run.testDurations
         )
+        await GateTimingRecorder.shared.record("baseline.coverage", start: coverageSpanStart)
 
         let recordWithProfiling = BaselineRecord(
             passed: record.passed,
@@ -127,13 +142,14 @@ public enum SharedBaselineEstablisher {
             testCommand: record.testCommand,
             buildDurationSeconds: record.buildDurationSeconds,
             testDurationSeconds: record.testDurationSeconds,
-            profilingDurationSeconds: measured.profilingDurationSeconds,
-            coverageReused: measured.reusedFromCache ? true : nil
+            profilingDurationSeconds: measured.profilingDurationSeconds, coverageReused: measured.reusedFromCache ? true : nil
         )
 
         var established = EstablishedBaseline(
             record: recordWithProfiling,
+            productInventory: artifact.productInventory,
             testDurationSeconds: testDuration,
+            testDurations: TimeoutController.baselineTestDurations(of: run, execution: configuration.execution),
             perTestCoverage: measured.perTestCoverage,
             coverage: measured.coverage
         )
@@ -152,8 +168,12 @@ public enum SharedBaselineEstablisher {
     /// summary is reduced to numbers, and the first is an infrastructure
     /// fact while the second is a real red suite.
     public static func suiteDidNotPassDiagnosis(_ run: TestRunResult) -> String {
-        """
-        The unmutated suite did not pass (\(run.status.rawValue)): \(run.diagnosis) Every \
+        let failing = run.summary?.failingTests ?? []
+        let named = failing.isEmpty ? "" : " Failing test(s): "
+            + failing.prefix(10).joined(separator: ", ")
+            + (failing.count > 10 ? " (and \(failing.count - 10) more)" : "") + "."
+        return """
+        The unmutated suite did not pass (\(run.status.rawValue)): \(run.diagnosis)\(named) Every \
         mutant is measured against this run, so nothing can be concluded until it is green.
         """
     }
@@ -175,21 +195,33 @@ public enum SharedBaselineEstablisher {
 /// `SharedBaselineEstablisher`'s own doc comment for why this exists.
 public struct EstablishedBaseline: Sendable {
     public let record: BaselineRecord
+    /// `BuildArtifact.productInventory` of the baseline build `record` hashes.
+    public let productInventory: String?
     /// The real, measured wall-clock baseline test duration — carried
     /// separately from `record.testDurationSeconds` (`Double?`, for
     /// `Codable` robustness reasons unrelated to this type) so a consumer
     /// on this path never has to unwrap an optional that is never actually
     /// absent here.
     public let testDurationSeconds: Double
+    /// What each test took in that run, when the adapter recorded it (`TestRunResult.testDurations`).
+    public let testDurations: [String: Double]?
+    /// Selections whose narrowed limit was found invalid, shared by every pass that runs mutants against this
+    /// baseline (schemata, then its isolated fallbacks), so a limit one retires the others do not use again.
+    public let retiredNarrowedLimits = RetiredNarrowedLimits()
     public let perTestCoverage: PerTestCoverageMap?
     public let coverage: CoverageMap?
     /// Unmutated products kept for kill baseline controls; its creator
     /// disposes of it (`BaselineControlSource.teardown`).
     var control: BaselineControlSource?
 
-    public init(record: BaselineRecord, testDurationSeconds: Double, perTestCoverage: PerTestCoverageMap?, coverage: CoverageMap?) {
+    public init(
+        record: BaselineRecord, productInventory: String? = nil, testDurationSeconds: Double, testDurations: [String: Double]? = nil,
+        perTestCoverage: PerTestCoverageMap?, coverage: CoverageMap?
+    ) {
         self.record = record
+        self.productInventory = productInventory
         self.testDurationSeconds = testDurationSeconds
+        self.testDurations = testDurations
         self.perTestCoverage = perTestCoverage
         self.coverage = coverage
     }

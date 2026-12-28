@@ -23,7 +23,8 @@ enum PlanCompatibilityValidator {
     static func check(
         _ plan: MutationPlan,
         against configuration: Configuration,
-        toolchain: ToolchainFingerprint
+        toolchain: ToolchainFingerprint,
+        otherMaxMutants: [Int?] = []
     ) -> [ConfigurationIssue] {
         var issues: [ConfigurationIssue] = []
 
@@ -50,19 +51,39 @@ enum PlanCompatibilityValidator {
             ))
         }
 
-        if plan.planningHash != configuration.planningHash {
-            issues.append(ConfigurationIssue(
-                severity: .warning,
-                path: "plan.planningHash",
-                message: """
-                A setting that decides what gets planned — source scope, operators, budget, or diff \
-                base — has changed since this plan was produced, so re-planning now would not produce \
-                this plan. Run `mutantkit verify` to check the plan's anchors still match the source, \
-                and re-plan to pick up the new scope. (Execution-only settings are deliberately not \
-                compared here: changing workers, report format or test selection does not change what \
-                was planned.)
-                """
-            ))
+        // The CLI diff base outranks the file, at planning time and on a re-plan.
+        var configuration = configuration
+        if let base = plan.diffBaseOverride {
+            configuration.execution.diffBase = base
+        }
+
+        do {
+            // `run` applies its mutant limit to the plan itself, so a plan made
+            // under any of `otherMaxMutants`, or under its own recorded
+            // `--max-mutants`, needs no re-planning either.
+            var limits = [configuration.execution.budget.maxMutants] + otherMaxMutants
+            if let recorded = plan.maxMutantsOverride { limits.append(recorded) }
+            let matches = try limits.contains { maxMutants in
+                var candidate = configuration
+                candidate.execution.budget.maxMutants = maxMutants
+                return try candidate.planningHash == plan.planningHash
+            }
+            if !matches {
+                issues.append(ConfigurationIssue(
+                    severity: .warning,
+                    path: "plan.planningHash",
+                    message: """
+                    A setting that decides what gets planned — source scope, operators, budget, or diff \
+                    base — has changed since this plan was produced, so re-planning now would not produce \
+                    this plan. Run `mutantkit verify` to check the plan's anchors still match the source, \
+                    and re-plan to pick up the new scope. (Execution-only settings are deliberately not \
+                    compared here: changing workers, report format or test selection does not change what \
+                    was planned.)
+                    """
+                ))
+            }
+        } catch {
+            issues.append(ConfigurationIssue(severity: .error, path: "configuration", message: "\(error)"))
         }
 
         return issues

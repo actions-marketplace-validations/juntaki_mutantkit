@@ -24,7 +24,7 @@ enum LocalPackageLayout {
             scratchRoot: scratchRoot, manifestDumps: manifestDumps
         )
         return AppleAdapterFactory.withSandboxLayout(
-            layout, resolution: resolution, configuration: configuration, projectRoot: projectRoot
+            layout, resolution: resolution, configuration: configuration
         )
     }
 
@@ -43,7 +43,7 @@ enum LocalPackageLayout {
                 manifestDumps: manifestDumps
             )
         } catch {
-            FileHandle.standardError.write(Data("The sandbox cannot be laid out: \(error)\n".utf8))
+            StderrDiagnostics.note("The sandbox cannot be laid out: \(error)")
             throw ExitCode(MutantKitExit.operationalError)
         }
     }
@@ -54,7 +54,7 @@ enum LocalPackageLayout {
         do {
             return try await workspaces.createSandbox(id: id)
         } catch let WorkspaceError.containment(refusal) {
-            FileHandle.standardError.write(Data("The sandbox cannot be built in: \(refusal)\n".utf8))
+            StderrDiagnostics.note("The sandbox cannot be built in: \(refusal)")
             throw ExitCode(MutantKitExit.operationalError)
         }
     }
@@ -65,7 +65,8 @@ enum LocalPackageLayout {
     /// The layout's local packages are announced once, when that proof
     /// accepts them: a refused layout is never described as copied.
     static func workspaceManager(
-        layout: SandboxLayout, kind: ProjectKind, projectPath: String?, scratchRoot: URL, cleanSubtreeCloning: Bool = false
+        layout: SandboxLayout, kind: ProjectKind, projectPath: String?, scratchRoot: URL, cleanSubtreeCloning: Bool = false,
+        inputClosure: SandboxInputClosure? = nil
     ) throws -> WorkspaceManager {
         var announcer: (@Sendable () -> Void)?
         if !layout.externalRoots.isEmpty {
@@ -76,7 +77,11 @@ enum LocalPackageLayout {
             scratchRoot: scratchRoot,
             cleanSubtreeCloning: cleanSubtreeCloning,
             containmentProof: AppleAdapterFactory.containmentProof(for: kind, projectPath: projectPath),
-            onContainmentProven: announcer
+            onContainmentProven: announcer,
+            inputClosure: inputClosure,
+            // `project.path` names a package directory only for SwiftPM; for an
+            // Xcode project it names the bundle.
+            packageRelativePath: kind == .swiftPackageMacOS ? ProjectPathResolution.packageRelativePath(projectPath: projectPath) : ""
         )
     }
 

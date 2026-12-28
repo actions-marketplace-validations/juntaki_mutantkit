@@ -210,11 +210,17 @@ extension MutationRunner {
                     status: .passed, summary: lastRun?.summary,
                     command: lastRun?.command ?? survivor.prepared.artifact.command,
                     resultArtifactPath: lastRun?.resultArtifactPath,
-                    diagnosis: "All \(survivor.prepared.selectedTests?.count ?? 0) covering test(s) passed across every wave."
+                    diagnosis: "All \(survivor.prepared.selectedTests?.count ?? 0) covering test(s) passed across every wave.",
+                    // Restates the last real wave's run, so it carries that
+                    // run's own cleanup verification forward.
+                    cleanupVerified: lastRun?.cleanupVerified ?? true, cleanupDiagnosis: lastRun?.cleanupDiagnosis
                 ),
                 attribution: .batch,
                 testDurationSeconds: survivor.cumulativeTestSeconds,
-                priorTestAttempts: survivor.attempts
+                priorTestAttempts: survivor.attempts,
+                // The last wave's bundle was published when that wave ended; its wave sandbox is gone.
+                appendCurrentAttempt: false,
+                alreadyPreserved: survivor.attempts.last?.preservedArtifact
             )
             try? await workspaces.destroy(survivor.prepared.workspace)
             results.append(result)
@@ -309,6 +315,9 @@ extension MutationRunner {
         baseline: BaselineContext, store: TestPriorityStore, batchable: any BatchTestable
     ) async -> WaveChunkOutcome {
         do {
+            // No batch once the run is aborting on an unverified cleanup; no
+            // survivor advances either.
+            try RunContainmentMonitor.current?.throwIfAborted()
             let batchSandbox = try await workspaces.createSandbox(id: id)
             let items = chunk.map { survivor in
                 BatchMutantItem(
@@ -339,8 +348,8 @@ extension MutationRunner {
             // timeout already goes through — without killing this batch's
             // shared `xcodebuild` invocation or losing its other members'
             // results. Every member of one chunk resolves to the identical
-            // `mutantLimitSeconds` today (the selected-test-width clamp
-            // that could once have varied it per mutant was removed, see
+            // `mutantLimitSeconds` today (batching is Xcode-only, which records
+            // no per-test baseline durations, see
             // `TimeoutController.mutantLimitSeconds(selectedTests:)`), so
             // one value covers the whole batch rather than needing
             // per-item grouping.
@@ -357,13 +366,13 @@ extension MutationRunner {
             let nativeTimeoutAllowanceSeconds: Double? = {
                 guard chunk.count > 1 else { return nil }
                 let allowance = baseline.timeouts.mutantLimitSeconds
-                return allowance >= 60 ? allowance : nil
+                return allowance >= ToolBudgets.nativeTimeoutAllowanceFloorSeconds ? allowance : nil
             }()
             let batchStarted = monotonicNow()
-            let runs = await batchable.runBatch(
+            let runs = await Self.observingCleanup(batchable.runBatch(
                 items, in: batchSandbox.workspaceRoot, timeoutSeconds: batchTimeout,
                 nativeTimeoutAllowanceSeconds: nativeTimeoutAllowanceSeconds
-            )
+            ))
             let duration = monotonicNow() - batchStarted
             // What THIS mutant's own budget is charged for its share of the
             // batch — configurations in a shared invocation run
@@ -401,7 +410,8 @@ extension MutationRunner {
                     survivor.prepared, baseline: baseline,
                     run: TestRunResult(
                         status: .infrastructureFailure, summary: nil, command: survivor.prepared.artifact.command,
-                        resultArtifactPath: nil, diagnosis: "No wave sandbox could be created: \(error)"
+                        resultArtifactPath: nil, diagnosis: "No wave sandbox could be created: \(error)",
+                        cleanupVerified: true
                     ),
                     attribution: .standalone,
                     testDurationSeconds: survivor.cumulativeTestSeconds
@@ -428,7 +438,8 @@ extension MutationRunner {
         let test = survivor.remainingTests[0]
         var run = batch.runs[survivor.prepared.point.id] ?? TestRunResult(
             status: .infrastructureFailure, summary: nil, command: survivor.prepared.artifact.command,
-            resultArtifactPath: nil, diagnosis: "This mutant's outcome was not reported back from its wave batch."
+            resultArtifactPath: nil, diagnosis: "This mutant's outcome was not reported back from its wave batch.",
+            cleanupVerified: true
         )
         // Real, individually-timed duration for THIS mutant, once
         // ground-truth verification below has actually measured one —
@@ -455,21 +466,30 @@ extension MutationRunner {
         // the batch's non-answers are.
         //
         // `.timedOut` is different from the other two, and is only
-        // ambiguous when `isBatchAttributedTimeout` says so (a
+        // ambiguous when `timeoutOrigin == .sharedBatch` (a
         // field introduced for exactly this
         // distinction, previously unused
         // on this path). A native-XCTest-timeout classification
-        // (`isBatchAttributedTimeout == false`) already names the one
+        // (`timeoutOrigin == .process`) already names the one
         // configuration responsible; rerunning it standalone here
         // before `finishAfterTest` below triggers its own, separate
         // `confirmTimedOutMutants` confirmation (narrowed to this
         // same witness test) pays for the identical single-test
         // confirmation twice. Only a genuine batch-wide kill
-        // (`isBatchAttributedTimeout == true` — the whole shared
+        // (`timeoutOrigin == .sharedBatch` — the whole shared
         // invocation was terminated with no way to tell which
         // configuration caused it) still needs this standalone rerun
         // to find out whether THIS mutant was actually responsible.
-        if (run.status == .timedOut && run.isBatchAttributedTimeout) || run.status == .infrastructureFailure
+        //
+        // The same holds for a `.process` timeout that did not run under the full per-mutant limit
+        // (a lone survivor's batch gets only what its earlier waves left of the budget, a summed
+        // batch limit is a different number, and a limit that was never recorded is unknown): a
+        // confirmation runs under the full limit, so a timeout under any other limit is not
+        // comparable to it. The standalone rerun is the observation under the full limit that the
+        // confirmation is then compared with.
+        let fullLimit = baseline.timeouts.mutantLimitSeconds
+        if (run.status == .timedOut && (run.timeoutOrigin == .sharedBatch || run.timedOutOutsideFullLimit(fullLimit)))
+            || run.status == .infrastructureFailure
             || batch.runs[survivor.prepared.point.id] == nil {
             let (standaloneRun, standaloneDuration) = await standaloneVerify(
                 survivor.prepared, selectedTests: [test], baseline: baseline
@@ -480,34 +500,19 @@ extension MutationRunner {
         }
 
         if run.status != .passed {
-            // Confirmation (retestKilledMutants/confirmCrashKills/
-            // confirmTimedOutMutants) reruns using `selectedTests` —
-            // narrowed here to just the one test that actually
-            // produced this wave's detection, not the mutant's whole
-            // original covering-test set, so a confirmation rerun
-            // reproduces the same single witness rather than a
-            // broader run that could reach a different result.
+            // `witness: test` narrows confirmation to this wave's one detecting test and credits
+            // it in the priority history only if the final outcome is a verified kill.
             //
             // testDurationSeconds is this mutant's *total* test time
             // across every wave, not just this final one — otherwise
             // a mutant killed on wave 3 would report only wave 3's
             // duration, silently dropping waves 1 and 2's.
             let result = await finishAfterTest(
-                survivor.prepared.narrowed(to: test), baseline: baseline, run: run, attribution: attribution,
+                survivor.prepared, baseline: baseline, run: run, attribution: attribution,
                 testDurationSeconds: survivor.cumulativeTestSeconds + (verifiedDurationSeconds ?? batch.perMutantShare),
-                priorTestAttempts: survivor.attempts, appendCurrentAttempt: true, currentAttemptWaveIndex: waveIndex
+                priorTestAttempts: survivor.attempts, appendCurrentAttempt: true, currentAttemptWaveIndex: waveIndex,
+                witness: test
             )
-            // Only a confirmed kill credits this test's priority
-            // history — checked against the *final* outcome, not the
-            // raw wave `run.status`: confirmation may have just
-            // downgraded it to `.flaky` or an unconfirmed `.timedOut`,
-            // and crediting a result that did not hold up would
-            // corrupt the learned ordering. Mirrors
-            // `PrioritizingTestAdapter.runMutant`'s identical
-            // distinction on the per-invocation path.
-            if result.outcome.isKilled {
-                await store.recordDetection(by: test)
-            }
             try? await workspaces.destroy(survivor.prepared.workspace)
             outcome.results.append(result)
         } else {
@@ -530,7 +535,7 @@ extension MutationRunner {
             // lives in would let the first survivor's preserve MOVE
             // it away, leaving nothing for the rest. Passing a
             // sandbox the artifact is never inside forces a copy.
-            let preservedArtifact = evidenceAssembler.preserve(
+            let preservedArtifact = await evidenceAssembler.preserve(
                 run.resultArtifactPath, for: survivor.prepared.point, in: survivor.prepared.sandbox,
                 label: "wave-\(waveIndex)"
             )
@@ -539,7 +544,8 @@ extension MutationRunner {
                 status: run.status.rawValue,
                 summary: run.summary,
                 command: run.command,
-                resultArtifact: preservedArtifact,
+                resultArtifact: preservedArtifact?.reference,
+                resultArtifactDigest: preservedArtifact?.digest,
                 waveIndex: waveIndex
             )
             let advanced = Array(survivor.remainingTests.dropFirst())
@@ -581,13 +587,14 @@ extension MutationRunner {
         let timeoutSeconds = baseline.timeouts.mutantLimitSeconds(selectedTests: selectedTests)
         let run = try? await confirmationCoordinator.runMutantTests(
             prepared.point, artifact: prepared.artifact, in: prepared.sandbox,
-            timeoutSeconds: timeoutSeconds, selectedTests: selectedTests
+            timeoutSeconds: timeoutSeconds, selectedTests: selectedTests, narrowedLimitGuard: baseline
         )
         let duration = monotonicNow() - testStarted
         return (
             run ?? TestRunResult(
                 status: .infrastructureFailure, summary: nil, command: prepared.artifact.command,
-                resultArtifactPath: nil, diagnosis: "The mutant's standalone verification test could not be run."
+                resultArtifactPath: nil, diagnosis: "The mutant's standalone verification test could not be run.",
+                cleanupVerified: true
             ),
             duration
         )

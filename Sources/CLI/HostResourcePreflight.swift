@@ -1,6 +1,6 @@
-import Darwin
 import Foundation
 import MutationExecution
+import MutationModel
 
 /// Turns a `ResourceSnapshot` (and a best-effort simulator-contention count)
 /// into warn-only diagnosis items — never `.failure` on its own.
@@ -56,10 +56,9 @@ enum HostResourcePreflight {
         snapshot: ResourceSnapshot,
         activeProcessorCount: Int,
         bootedSimulatorCount: Int?,
-        availableMemoryBytes: UInt64? = HostResourcePreflight.availableMemoryBytes(),
         simulatorApplicable: Bool = true
     ) -> [DiagnosisItem] {
-        diagnoseHost(snapshot: snapshot, activeProcessorCount: activeProcessorCount, availableMemoryBytes: availableMemoryBytes)
+        diagnoseHost(snapshot: snapshot, activeProcessorCount: activeProcessorCount)
             + diagnoseSimulators(bootedSimulatorCount: bootedSimulatorCount, simulatorApplicable: simulatorApplicable)
     }
 
@@ -71,12 +70,14 @@ enum HostResourcePreflight {
     /// simulator one.
     static func diagnoseHost(
         snapshot: ResourceSnapshot,
-        activeProcessorCount: Int,
-        availableMemoryBytes: UInt64? = HostResourcePreflight.availableMemoryBytes()
+        activeProcessorCount: Int
     ) -> [DiagnosisItem] {
         var items: [DiagnosisItem] = []
 
-        if let availableMemoryBytes {
+        // Judges `snapshot.availableMemoryBytes` (free + inactive + purgeable),
+        // never the literal `freeMemoryBytes`: macOS keeps free pages low by
+        // design, so judging them made a healthy host look starved.
+        if let availableMemoryBytes = snapshot.availableMemoryBytes {
             let gigabytes = Double(availableMemoryBytes) / 1_000_000_000
             let low = availableMemoryBytes < lowAvailableMemoryBytes
             let lowMemoryRemedy = "Close other heavy applications before a long corpus run — low available memory has "
@@ -85,7 +86,7 @@ enum HostResourcePreflight {
                 name: "Available memory",
                 status: low ? .warning : .ok,
                 code: .availableMemory,
-                detail: String(format: "%.1f GB available", gigabytes),
+                detail: String(format: "%.1f GB available (free + inactive + purgeable pages)", gigabytes),
                 remedy: low ? lowMemoryRemedy : nil
             ))
         } else {
@@ -153,37 +154,6 @@ enum HostResourcePreflight {
         }
     }
 
-    /// `vm_statistics64.free_count` alone is not "available memory" on macOS
-    /// — the kernel deliberately keeps free pages low and holds recently-used
-    /// file data in the reclaimable `inactive`/`purgeable` pools instead of
-    /// discarding it, so a healthy machine with plenty of headroom can still
-    /// report only a few hundred MB of literal free pages (a codex review of
-    /// this preflight caught it doing exactly that on the machine it was
-    /// developed on — `free_count` alone made `--require-healthy-host`
-    /// trigger-happy on hosts with nothing actually wrong). Free + inactive +
-    /// purgeable approximates what Activity Monitor calls "available" memory
-    /// — pages the kernel can reclaim without touching anything actively in
-    /// use. `nil` on any failure to query — absence of the number, not a
-    /// fabricated zero, mirroring `ResourceSnapshot.freeMemoryBytes`.
-    static func availableMemoryBytes() -> UInt64? {
-        var pageSize: vm_size_t = 0
-        guard host_page_size(mach_host_self(), &pageSize) == KERN_SUCCESS else { return nil }
-
-        var stats = vm_statistics64_data_t()
-        var count = mach_msg_type_number_t(
-            MemoryLayout<vm_statistics64_data_t>.size / MemoryLayout<integer_t>.size
-        )
-        let result = withUnsafeMutablePointer(to: &stats) { pointer -> kern_return_t in
-            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { rebound in
-                host_statistics64(mach_host_self(), HOST_VM_INFO64, rebound, &count)
-            }
-        }
-        guard result == KERN_SUCCESS else { return nil }
-
-        let reclaimablePages = UInt64(stats.free_count) + UInt64(stats.inactive_count) + UInt64(stats.purgeable_count)
-        return reclaimablePages * UInt64(pageSize)
-    }
-
     /// This is a best-effort check meant to run before every corpus run, so
     /// it must never itself become the thing that makes a run hang — a
     /// second codex review found the first version could: `simctl` writing
@@ -193,7 +163,7 @@ enum HostResourcePreflight {
     /// stderr is discarded (nothing here reads it, so there is nothing to
     /// drain), and the process is raced against a timeout that kills it and
     /// returns `nil` rather than hanging.
-    static let simctlTimeoutSeconds: UInt64 = 5
+    static let simctlTimeoutSeconds: UInt64 = ToolBudgets.simctlProbeSeconds
 
     /// A fourth codex review found `terminate()` (`SIGTERM`) alone is not a
     /// guaranteed bound: a `simctl` wedged badly enough to need this timeout
@@ -203,12 +173,26 @@ enum HostResourcePreflight {
     /// is how long `SIGTERM` gets before escalating to `SIGKILL`, which the
     /// kernel cannot ignore — the one thing that actually guarantees the
     /// pipe closes and the read unblocks.
-    static let simctlKillGraceSeconds: UInt64 = 1
+    static let simctlKillGraceSeconds: UInt64 = ToolBudgets.simctlKillGraceSeconds
+
+    /// Launches the probe process: `(executable, arguments, workingDirectory, timeoutSeconds, killGraceSeconds)`.
+    /// A seam so a test can drive the process-table reader of the real supervisor without a real `simctl`.
+    typealias ProbeLauncher = @Sendable (String, [String], URL, Double, Double) async throws -> ProcessResult
+
+    static let supervisedProbeLauncher: ProbeLauncher = { executable, arguments, directory, timeout, grace in
+        try await ProcessSupervisor.run(
+            executable: executable,
+            arguments: arguments,
+            workingDirectory: directory,
+            timeoutSeconds: timeout,
+            terminationGracePeriodSeconds: grace
+        )
+    }
 
     /// Best-effort, read-only: counts devices `simctl` reports as `Booted`.
     /// `nil` on any failure to run, parse, or finish within
     /// `simctlTimeoutSeconds` — absence of the count, not a fabricated zero,
-    /// mirroring `ResourceSnapshot.freeMemoryBytes`.
+    /// mirroring `HostMemory.current`.
     ///
     /// A fifth review, found the hard way during a real full acceptance-
     /// suite run (thousands of concurrent `ProcessSupervisor`-spawned
@@ -227,20 +211,26 @@ enum HostResourcePreflight {
     /// polling `waitpid`, never depending on Foundation's shared SIGCHLD
     /// dispatch, so this delegates to it instead of re-solving the same
     /// problem a second, less robust way.
-    static func bootedSimulatorCount() async -> Int? {
+    static func bootedSimulatorCount(launch: ProbeLauncher = supervisedProbeLauncher) async -> Int? {
         let result: ProcessResult
         do {
-            result = try await ProcessSupervisor.run(
-                executable: "/usr/bin/xcrun",
-                arguments: ["simctl", "list", "devices", "booted", "--json"],
-                workingDirectory: FileManager.default.temporaryDirectory,
-                timeoutSeconds: Double(simctlTimeoutSeconds),
-                terminationGracePeriodSeconds: Double(simctlKillGraceSeconds)
-            )
+            // Outside the run's containment monitor: this read-only probe
+            // produces no evidence and holds no sandbox, simulator or port, so
+            // an unverifiable cleanup of it costs only this best-effort signal
+            // ("could not be determined"), never the whole run.
+            result = try await RunContainmentMonitor.$current.withValue(nil) {
+                try await launch(
+                    "/usr/bin/xcrun",
+                    ["simctl", "list", "devices", "booted", "--json"],
+                    FileManager.default.temporaryDirectory,
+                    Double(simctlTimeoutSeconds),
+                    Double(simctlKillGraceSeconds)
+                )
+            }
         } catch {
             return nil
         }
-        guard result.succeeded else { return nil }
+        guard result.succeededWithCompleteOutput else { return nil }
 
         struct Payload: Decodable {
             struct Device: Decodable { let state: String }

@@ -167,7 +167,7 @@ struct BaselineControlTests {
     func checkpointWithoutControlIsNotAKill() async throws {
         let point = try makeAnchoredPoint()
         let plan = makePlan(mutations: [point])
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("baseline-control-\(UUID().uuidString).jsonl")
+        let url = TestTemp.root.appendingPathComponent("baseline-control-\(UUID().uuidString).jsonl")
         defer { try? FileManager.default.removeItem(at: url) }
         let store = CheckpointStore(url: url, policy: Self.retestPolicy)
         try await store.record(try observations(control: nil, planID: plan.planID, workUnitID: plan.workUnitID), durationSeconds: 1)
@@ -177,15 +177,13 @@ struct BaselineControlTests {
         #expect(resumed.first?.outcome != .killedByAssertion)
     }
 
-    @Test("A cached kill stamped by the previous verifier version is a miss, and one without a control never reloads as a kill")
+    @Test("A cached kill without a control never reloads as a kill")
     func cacheDoesNotServeUncontrolledKills() async throws {
         struct RawCacheRecord: Codable {
             let key: MutationResultCache.Key
             let observations: MutationObservations
-            let verificationVersion: Int
-            let executionVersion: Int
         }
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("baseline-control-cache-\(UUID().uuidString)")
+        let root = TestTemp.root.appendingPathComponent("baseline-control-cache-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let point = try makeAnchoredPoint()
@@ -196,16 +194,9 @@ struct BaselineControlTests {
         }
 
         let uncontrolled = try observations(control: nil, planID: Self.planID)
-        let previous = MutationResultCache.Key(mutationID: point.id, contextDigest: "version-13")
-        try JSONEncoder().encode(RawCacheRecord(
-            key: previous, observations: uncontrolled, verificationVersion: 13, executionVersion: ExecutionImplementationVersion.current
-        )).write(to: file(previous))
-        #expect(await cache.load(previous, point: point, planID: Self.planID, workUnitID: Self.workUnitID) == nil)
-
         let current = MutationResultCache.Key(mutationID: point.id, contextDigest: "version-current")
         try JSONEncoder().encode(RawCacheRecord(
-            key: current, observations: uncontrolled, verificationVersion: MutationVerdictVerifier.currentVersion,
-            executionVersion: ExecutionImplementationVersion.current
+            key: current, observations: uncontrolled
         )).write(to: file(current))
         let loaded = await cache.load(current, point: point, planID: Self.planID, workUnitID: Self.workUnitID)
         #expect(loaded?.outcome != .killedByAssertion)

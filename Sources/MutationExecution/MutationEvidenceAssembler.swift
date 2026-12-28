@@ -29,9 +29,11 @@ import SwiftFrontend
 /// identical to what `verificationPolicy` used to compute fresh each time.
 struct MutationEvidenceAssembler: Sendable {
     let plan: MutationPlan
+    /// What this run finalized, in memory: the stop path reports from it, so a run without a checkpoint store keeps its finished verdicts.
+    let finished = FinishedResults()
     let policy: MutationVerdictVerifier.VerdictVerificationPolicy
     let checkpoints: CheckpointStore?
-    let artifactsRoot: URL?
+    let artifactStore: ResultArtifactStore?
     let resultCache: MutationResultCache?
     let resultCacheDigest: String?
     let progress: MutationModel.ProgressReporter?
@@ -43,6 +45,9 @@ struct MutationEvidenceAssembler: Sendable {
     /// persisted anywhere: it must be re-run on resume, not remembered as an
     /// infrastructure failure the interruption itself caused.
     var stop: RunStopRequest?
+    /// Set when results are stamped with another work unit than `plan`'s own (see `MutationRunner.workUnitID`).
+    var reportedWorkUnitID: String?
+    private var workUnitID: String { reportedWorkUnitID ?? plan.workUnitID }
 
     /// Whether the mutation reached the binary the tests ran against.
     ///
@@ -50,8 +55,10 @@ struct MutationEvidenceAssembler: Sendable {
     /// to the baseline's is proof the mutation did *not* run — whatever the
     /// source diff says. `nil` means the adapter could not tell us, which is not
     /// the same as either answer.
-    static func activationEvidence(mutantHash: String?, baselineHash: String?) -> ActivationEvidence? {
-        guard let mutantHash, let baselineHash else { return nil }
+    static func activationEvidence(
+        mutantHash: String?, mutantInventory: String?, baselineHash: String?, baselineInventory: String?
+    ) -> ActivationEvidence? {
+        guard let mutantHash, let baselineHash, mutantInventory == baselineInventory else { return nil }
         return mutantHash == baselineHash
             ? .buildProductIdenticalToBaseline(hash: mutantHash)
             : .buildProductDiffersFromBaseline(mutantHash: mutantHash, baselineHash: baselineHash)
@@ -72,7 +79,7 @@ struct MutationEvidenceAssembler: Sendable {
     /// (`.infrastructureFailure`) and a diagnosis; that is enough for
     /// `MutationObservations.infrastructureFailureDiagnosis` today.
     ///
-    /// `workUnitID` is `plan.workUnitID` (a real shard identity, not
+    /// `workUnitID` is the runner's (a real shard identity, not
     /// `plan.planID`, which stays constant across every shard of the same
     /// plan and so cannot distinguish them) — `plan.planID` was used here
     /// before Stage 1; that was a real bug this stage fixes, not a
@@ -106,7 +113,7 @@ struct MutationEvidenceAssembler: Sendable {
         testDurationSeconds: Double? = nil,
         confirmationDurationSeconds: Double? = nil
     ) async -> MutationResult {
-        let ref = PlannedMutationRef.forPoint(point, planID: plan.planID, workUnitID: plan.workUnitID)
+        let ref = PlannedMutationRef.forPoint(point, planID: plan.planID, workUnitID: workUnitID)
         let observations = MutationObservations(
             plannedMutation: ref,
             sourceApplication: sourceApplication,
@@ -120,7 +127,7 @@ struct MutationEvidenceAssembler: Sendable {
         let result: MutationResult
         do {
             result = try MutationResult.projected(
-                from: record, point: point, planID: plan.planID, workUnitID: plan.workUnitID,
+                from: record, point: point, planID: plan.planID, workUnitID: workUnitID,
                 durationSeconds: durationSeconds, buildDurationSeconds: buildDurationSeconds,
                 testDurationSeconds: testDurationSeconds, confirmationDurationSeconds: confirmationDurationSeconds
             )
@@ -140,6 +147,24 @@ struct MutationEvidenceAssembler: Sendable {
             return result
         }
 
+        // An unverified cleanup in any observed run aborts the run (the
+        // verifier has already made this record `.infrastructureFailure`).
+        // Once the run is aborting, nothing is persisted: a checkpoint or
+        // cache entry written now would carry an observation from a run
+        // whose isolation is unproven into a resume or a later run. `run()`
+        // throws, so `result` is never reported. What was persisted before
+        // the trip is discarded when the run's scope ends (`MutationRunner`'s
+        // `onAbort` registration).
+        let monitor = RunContainmentMonitor.current
+        if let unverified = observations.firstUnverifiedCleanupRun {
+            monitor?.observe(unverified)
+        }
+        if monitor?.isAborted == true {
+            return result
+        }
+
+        // Same point as the checkpoint write: after the forced-stop discard and the abort check above.
+        await finished.add(result)
         do {
             try await checkpoints?.record(
                 observations, durationSeconds: durationSeconds, buildDurationSeconds: buildDurationSeconds,
@@ -154,7 +179,7 @@ struct MutationEvidenceAssembler: Sendable {
             // `RunReport.operationalIssues` (for a reader of `report.json`
             // afterward) is worth more than either alone.
             let diagnosis = "checkpoint write failed for \(point.id): \(error)"
-            FileHandle.standardError.write(Data("warning: \(diagnosis)\n".utf8))
+            StderrDiagnostics.warning("\(diagnosis)")
             await operationalIssues.append(
                 OperationalIssue(severity: .warning, kind: .checkpointWriteFailed, mutationID: point.id, diagnosis: diagnosis)
             )
@@ -167,7 +192,7 @@ struct MutationEvidenceAssembler: Sendable {
                 for: MutationResultCache.Key(mutationID: point.id, contextDigest: resultCacheDigest)
             )
         }
-        await progress?.recordCompletion(outcome: result.outcome)
+        await progress?.recordCompletion(outcome: result.outcome, id: result.id.rawValue)
         return result
     }
 
@@ -200,7 +225,7 @@ struct MutationEvidenceAssembler: Sendable {
         activation: ActivationEvidence? = nil,
         buildCommand: CommandRecord? = nil,
         testCommand: CommandRecord? = nil,
-        resultArtifact: String? = nil,
+        resultArtifact: ResultArtifactStore.Published? = nil,
         crashConfirmation: CrashConfirmation? = nil,
         timeoutConfirmation: TimeoutConfirmation? = nil,
         testAttempts: [TestAttemptEvidence] = []
@@ -213,7 +238,8 @@ struct MutationEvidenceAssembler: Sendable {
             applicationEvidence: activation.map(MutationApplicationEvidence.isolated),
             buildCommand: artifact?.command ?? buildCommand,
             testCommand: testCommand,
-            resultArtifact: resultArtifact,
+            resultArtifact: resultArtifact?.reference,
+            resultArtifactDigest: resultArtifact?.digest,
             crashConfirmation: crashConfirmation,
             timeoutConfirmation: timeoutConfirmation,
             testAttempts: testAttempts
@@ -231,31 +257,40 @@ struct MutationEvidenceAssembler: Sendable {
     /// kill preserves one artifact per wave it survived, plus its final
     /// one): without a distinguishing label, a later wave's identically-named
     /// bundle would land at the same destination path as an earlier one.
-    func preserve(_ url: URL?, for point: MutationPoint, in sandbox: URL, label: String? = nil) -> String? {
-        guard let url, let artifactsRoot, FileManager.default.fileExists(atPath: url.path) else { return nil }
+    ///
+    /// `existing`: `url` restates an attempt already published when it ended, possibly from a
+    /// sandbox that no longer exists; that publication is the answer, nothing is published again.
+    func preserve(
+        _ url: URL?, for point: MutationPoint, in sandbox: URL, label: String? = nil, reusing existing: ResultArtifactStore.Published? = nil
+    ) async -> ResultArtifactStore.Published? {
+        if let existing { return existing }
+        guard let url, let artifactStore, FileManager.default.fileExists(atPath: url.path) else { return nil }
 
-        let filename = label.map { "\($0)-\(url.lastPathComponent)" } ?? url.lastPathComponent
-        let relative = point.id.rawValue + "/" + filename
-        let destination = artifactsRoot.appendingPathComponent(relative)
-
+        // Copy rather than move when the bundle lives outside the sandbox:
+        // there it may be a directory the adapter still owns.
+        let move = url.resolvingSymlinksInPath().path.hasPrefix(sandbox.path + "/")
         do {
-            try FileManager.default.createDirectory(
-                at: destination.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
-            try? FileManager.default.removeItem(at: destination)
-
-            // Copy rather than move when the bundle lives outside the sandbox:
-            // there it may be a directory the adapter still owns.
-            if url.resolvingSymlinksInPath().path.hasPrefix(sandbox.path + "/") {
-                try FileManager.default.moveItem(at: url, to: destination)
-            } else {
-                try FileManager.default.copyItem(at: url, to: destination)
-            }
+            return try artifactStore.publish(url, mutationID: point.id.rawValue, label: label, moveSource: move)
         } catch {
+            let diagnosis = "result artifact for \(point.id) was not preserved: \(error)"
+            StderrDiagnostics.warning("\(diagnosis)")
+            await operationalIssues.append(
+                OperationalIssue(severity: .warning, kind: .resultArtifactNotPreserved, mutationID: point.id, diagnosis: diagnosis)
+            )
             return nil
         }
+    }
+}
 
-        return relative
+/// The results one runner finalized in this run, kept in memory. A result finalized after a forced stop or an abort never gets here.
+actor FinishedResults {
+    private var byID: [MutationID: MutationResult] = [:]
+
+    func add(_ result: MutationResult) {
+        byID[result.id] = result
+    }
+
+    func all() -> [MutationResult] {
+        byID.values.sorted { $0.id < $1.id }
     }
 }

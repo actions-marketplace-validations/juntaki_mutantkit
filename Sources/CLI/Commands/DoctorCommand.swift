@@ -42,7 +42,9 @@ struct DoctorCommand: AsyncParsableCommand {
 
     func run() async throws {
         let root = common.resolvedProjectRoot
-        let outcome = await ReadinessCheck.run(root: root, configPath: common.configPath, skipBuild: skipBuild)
+        let outcome = try await JSONOutput.reportingContainmentRefusal(json: json) {
+            try await ReadinessCheck.run(root: root, configPath: common.configPath, skipBuild: skipBuild)
+        }
 
         // Appended here, in `DoctorCommand` itself, rather than inside
         // `ReadinessCheck.diagnose` where every other item above is
@@ -84,7 +86,7 @@ struct DoctorCommand: AsyncParsableCommand {
         guard diagnosis.canProceed else {
             if !json {
                 // v0.5 Stable Contracts: diagnostics go to stderr, not stdout.
-                FileHandle.standardError.write(Data("\nNot ready. Fix the failures above, then run `mutantkit doctor` again.\n".utf8))
+                StderrDiagnostics.note("\nNot ready. Fix the failures above, then run `mutantkit doctor` again.")
             }
             throw ExitCode(MutantKitExit.operationalError)
         }
@@ -143,6 +145,7 @@ struct DoctorCommand: AsyncParsableCommand {
         // concrete path, not because `doctor` creates or touches it.
         let previewScratchRoot = root.appendingPathComponent(".mutantkit/sandboxes", isDirectory: true)
         let cachePath = WorkspaceManager.moduleCachePath(underScratchRoot: previewScratchRoot, fingerprint: fingerprint.digest)
+            .path + "-<run>/g<generation>"
 
         return DiagnosisItem(
             name: "Shared module cache",
@@ -153,7 +156,7 @@ struct DoctorCommand: AsyncParsableCommand {
             (isolated SwiftPM/macOS builds only today — no effect on an Xcode project/workspace or a non-macOS \
             Swift package; on Xcode 27 it is not expected to speed anything up). APFS clonefile: \(cloneSupported ? "supported" : "not supported — falls back to a plain copy"). \
             Toolchain fingerprint \(fingerprint.digest) (\(fingerprint.canonicalDescription)). \
-            Resolved cache path for `mutantkit run`: \(cachePath.path).
+            Run-private cache directory for `mutantkit run` (created fresh by each run, removed by a later run once its owner has exited): \(cachePath).
             """
         )
     }

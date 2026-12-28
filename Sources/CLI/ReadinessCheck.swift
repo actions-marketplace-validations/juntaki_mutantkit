@@ -2,6 +2,7 @@ import AppleBuildAdapters
 import Foundation
 import MutationExecution
 import MutationModel
+import Reporting
 
 /// The environment/config diagnostics `mutantkit doctor` runs, factored out so
 /// `mutantkit setup` can run the exact same checks as one step of its own
@@ -20,9 +21,9 @@ enum ReadinessCheck {
         let diagnosis: BuildDiagnosis
     }
 
-    static func run(root: URL, configPath: String?, skipBuild: Bool) async -> Outcome {
+    static func run(root: URL, configPath: String?, skipBuild: Bool) async throws -> Outcome {
         let (configuration, configStatus) = loadConfiguration(configPath: configPath, root: root)
-        return await diagnose(configuration: configuration, configStatus: configStatus, root: root, skipBuild: skipBuild)
+        return try await diagnose(configuration: configuration, configStatus: configStatus, root: root, skipBuild: skipBuild)
     }
 
     /// Diagnoses an already-resolved `Configuration` directly, instead of
@@ -38,9 +39,9 @@ enum ReadinessCheck {
     /// answering "is what's already here ready" instead of "would writing
     /// this leave the project ready", which is the only question a preview
     /// exists to answer.
-    static func run(root: URL, configuration: Configuration, skipBuild: Bool) async -> Outcome {
+    static func run(root: URL, configuration: Configuration, skipBuild: Bool) async throws -> Outcome {
         let configStatus = validationFailure(for: configuration, root: root)
-        return await diagnose(configuration: configuration, configStatus: configStatus, root: root, skipBuild: skipBuild)
+        return try await diagnose(configuration: configuration, configStatus: configStatus, root: root, skipBuild: skipBuild)
     }
 
     private static func diagnose(
@@ -48,8 +49,8 @@ enum ReadinessCheck {
         configStatus: DiagnosisItem?,
         root: URL,
         skipBuild: Bool
-    ) async -> Outcome {
-        let toolchain = await ToolchainProbe.fingerprint(workingDirectory: root).fingerprint
+    ) async throws -> Outcome {
+        let toolchain = try await ToolchainProbe.fingerprint(workingDirectory: root).fingerprint
         var items: [DiagnosisItem] = []
         if let configStatus {
             items.append(configStatus)
@@ -124,26 +125,28 @@ enum ReadinessCheck {
         items.append(contentsOf: HostResourcePreflight.diagnose(
             snapshot: snapshot,
             activeProcessorCount: ProcessInfo.processInfo.activeProcessorCount,
-            bootedSimulatorCount: bootedSimulatorCount,
-            availableMemoryBytes: HostResourcePreflight.availableMemoryBytes()
+            bootedSimulatorCount: bootedSimulatorCount
         ))
 
         return Outcome(configuration: configuration, diagnosis: BuildDiagnosis(items: deduplicated(items)))
     }
 
     static func render(_ diagnosis: BuildDiagnosis) -> String {
-        diagnosis.items.map { item in
+        var table = TextTable(columns: [.init(), .init(), .init()], separator: " ", showsHeader: false)
+        for item in diagnosis.items {
             let mark = switch item.status {
             case .ok: "✓"
             case .warning: "!"
             case .failure: "✗"
             }
-            var line = "\(mark) \(item.name.padding(toLength: max(22, item.name.count), withPad: " ", startingAt: 0)) \(item.detail)"
-            if let remedy = item.remedy {
-                line += "\n  └─ \(remedy)"
-            }
-            return line
-        }.joined(separator: "\n")
+            table.addRow([mark, item.name, item.detail])
+        }
+        var lines: [String] = []
+        for (item, line) in zip(diagnosis.items, table.render()) {
+            lines.append(line)
+            if let remedy = item.remedy { lines.append("  └─ \(remedy)") }
+        }
+        return lines.joined(separator: "\n")
     }
 
     // Config is optional here on purpose: doctor has to work *before* there is
@@ -161,7 +164,7 @@ enum ReadinessCheck {
             switch error {
             case .notFound:
                 break
-            case .unreadable, .malformed, .unsupportedVersion, .invalidEnvironmentValue:
+            case .malformed, .unsupportedVersion, .unknownKey, .invalidEnvironmentValue:
                 configStatus = DiagnosisItem(
                     name: "Configuration",
                     status: .failure,
@@ -170,6 +173,14 @@ enum ReadinessCheck {
                     remedy: "Fix mutantkit.yml, or remove it to fall back to defaults."
                 )
             }
+        } catch let error as UserFileError {
+            configStatus = DiagnosisItem(
+                name: "Configuration",
+                status: .failure,
+                code: .configurationInvalid,
+                detail: error.description,
+                remedy: "Fix mutantkit.yml, or remove it to fall back to defaults."
+            )
         } catch {
             configStatus = DiagnosisItem(name: "Configuration", status: .failure, code: .configurationInvalid, detail: "\(error)")
         }
@@ -281,9 +292,7 @@ enum ReadinessCheck {
     /// Isolated mode makes a full source copy per concurrent mutant, so running
     /// out of disk mid-run is a realistic failure rather than a theoretical one.
     private static func diskSpaceItem(for root: URL) -> DiagnosisItem {
-        guard let values = try? root.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
-              let available = values.volumeAvailableCapacityForImportantUsage
-        else {
+        guard let available = availableDiskSpace(at: root) else {
             return DiagnosisItem(name: "Disk space", status: .warning, code: .diskSpace, detail: "could not be determined")
         }
 
@@ -325,9 +334,9 @@ enum ReadinessCheck {
     /// (possibly wrong, possibly absent) configuration just failed to
     /// resolve — `doctor`'s whole purpose is to be trustworthy even when
     /// the config is broken, so this does not trust it either. Every
-    /// detection step is best-effort (`try?`): a failure here must never
-    /// make `doctor` itself throw or lose the original remedy text
-    /// entirely, only fail to enrich it.
+    /// detection step is best-effort: a failure here must never make
+    /// `doctor` itself throw or lose the original remedy text, and a failed
+    /// project detection is appended to it.
     /// A real 4-way local benchmark against a real, large production iOS
     /// app found the untuned defaults `init` used to generate for every
     /// project kind measured as the *slowest* of the four profiles
@@ -367,7 +376,12 @@ enum ReadinessCheck {
 
     private static func remedy(forFailedResolutionIn root: URL, configuration: Configuration) async -> String {
         let fallback = "Set `project.kind`, `project.scheme` and `project.destination` in mutantkit.yml explicitly."
-        guard let detection = try? await ProjectDetector.detect(in: root) else { return fallback }
+        let detection: ProjectDetection
+        do {
+            detection = try await ProjectDetector.detect(in: root)
+        } catch {
+            return "\(fallback) Project detection failed: \(error)"
+        }
 
         let xcodeDetection = await XcodeConfigDetector.detect(
             kind: detection.kind, projectFile: detection.projectFile, projectRoot: root

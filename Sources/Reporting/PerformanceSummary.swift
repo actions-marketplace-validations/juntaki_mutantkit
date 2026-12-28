@@ -109,6 +109,16 @@ public struct PerformanceSummary: Codable, Sendable, Hashable {
     /// unaccounted for." `nil` when `mutantTestSeconds` itself is unavailable
     /// (see that property) — the accounting is incomplete, not merely small.
     public let otherSeconds: Double?
+    /// Wall time of the first coverage-enabled run (instrumented rebuild plus that unit's test); inside
+    /// `baselineProfilingSeconds`, shown for detail and not subtracted again. `nil` when not timed.
+    public let coverageRebuildSeconds: Double?
+    /// Schemata chunk builds: how many, their summed duration, and the wall time any of them was running
+    /// (the part of `otherSeconds` they used to hide). `nil` when the run recorded none.
+    public let chunkBuildCount: Int?
+    public let chunkBuildSumSeconds: Double?
+    public let chunkBuildWallSeconds: Double?
+    /// The chunk builds per target and wave, in target then wave order.
+    public let chunkBuildWaves: [FixedCostTiming.ChunkBuildWave]
     public let batchCount: Int?
     public let totalConfigurations: Int?
     public let averageConfigurationsPerBatch: Double?
@@ -151,7 +161,14 @@ public struct PerformanceSummary: Codable, Sendable, Hashable {
 
         let batchDurations = report.batchExecution?.batchDurations ?? []
         let batchCountRan = report.batchExecution?.batchCount ?? 0
-        if !batchDurations.isEmpty {
+        let partialBatchCoverage = report.batchExecution?.shardCoverage != nil
+        if partialBatchCoverage {
+            // A merged report where only some shards recorded batch execution:
+            // the batch durations omit the other shards' tests and their
+            // per-mutant durations may or may not duplicate a batch. Report
+            // unavailable rather than a total that covers only part of the run.
+            mutantTestSeconds = nil
+        } else if !batchDurations.isEmpty {
             // A real batch ran this run: `testAndFinish` fanned every
             // ready-to-test mutant through the batched path, so every fresh
             // mutant's `testDurationSeconds` is a duplicate of one of these
@@ -175,13 +192,22 @@ public struct PerformanceSummary: Codable, Sendable, Hashable {
             mutantTestSeconds = freshResults.compactMap(\.testDurationSeconds).reduce(0, +)
         }
 
-        batchCount = report.batchExecution?.batchCount
-        totalConfigurations = report.batchExecution?.totalConfigurations
-        averageConfigurationsPerBatch = report.batchExecution?.averageConfigurationsPerBatch
+        let wholeRunBatch = partialBatchCoverage ? nil : report.batchExecution
+        batchCount = wholeRunBatch?.batchCount
+        totalConfigurations = wholeRunBatch?.totalConfigurations
+        averageConfigurationsPerBatch = wholeRunBatch?.averageConfigurationsPerBatch
+
+        let fixedCost = report.fixedCostTiming
+        coverageRebuildSeconds = fixedCost?.coverageRebuildSeconds
+        let hasChunkBuilds = !(fixedCost?.chunkBuilds.isEmpty ?? true)
+        chunkBuildCount = hasChunkBuilds ? fixedCost?.chunkBuildCount : nil
+        chunkBuildSumSeconds = hasChunkBuilds ? fixedCost?.chunkBuildSumSeconds : nil
+        chunkBuildWallSeconds = hasChunkBuilds ? fixedCost?.chunkBuildWallSeconds : nil
+        chunkBuildWaves = fixedCost?.chunkBuilds ?? []
 
         if let mutantTestSeconds {
             let accountedSeconds = (baselineBuildSeconds ?? 0) + (baselineTestSeconds ?? 0) + (baselineProfilingSeconds ?? 0)
-                + mutantBuildSeconds + mutantTestSeconds + confirmationSeconds
+                + mutantBuildSeconds + mutantTestSeconds + confirmationSeconds + (chunkBuildWallSeconds ?? 0)
             // Clamped, not raw: overlapping concurrent workers can make the
             // accounted sum legitimately exceed wall clock — see this
             // property's doc comment.
@@ -217,6 +243,11 @@ public struct PerformanceReporter: Reporter {
             return "\(value)"
         }
 
+        let chunkLine = summary.chunkBuildCount.map { "\($0) / \(seconds(summary.chunkBuildSumSeconds))" } ?? "n/a"
+        let waveLines = summary.chunkBuildWaves.map {
+            "\n    \($0.target) wave \($0.wave): \($0.chunkCount) chunks, sum \(seconds($0.sumSeconds)), wall \(seconds($0.wallSeconds))"
+        }.joined()
+
         return """
         MutantKit performance summary
           total wall clock:      \(seconds(summary.totalWallClockSeconds))
@@ -224,7 +255,10 @@ public struct PerformanceReporter: Reporter {
             baseline build:      \(seconds(summary.baselineBuildSeconds))
             baseline test:       \(seconds(summary.baselineTestSeconds))
             baseline profiling:  \(seconds(summary.baselineProfilingSeconds))
+              coverage rebuild:  \(seconds(summary.coverageRebuildSeconds))
           mutant build (sum):    \(seconds(summary.mutantBuildSeconds))
+          chunk builds (wall):   \(seconds(summary.chunkBuildWallSeconds))
+            chunks / sum:        \(chunkLine)
           mutant test (sum):     \(seconds(summary.mutantTestSeconds))
           confirmation (sum):    \(seconds(summary.confirmationSeconds))
           other / unaccounted:   \(seconds(summary.otherSeconds))
@@ -240,6 +274,6 @@ public struct PerformanceReporter: Reporter {
           cache-reused mutants: \(summary.cachedMutants)
           crash confirmations:   \(summary.crashConfirmations)
           timeout confirmations: \(summary.timeoutConfirmations)
-        """
+        """ + (waveLines.isEmpty ? "" : "\n  chunk build waves:" + waveLines)
     }
 }

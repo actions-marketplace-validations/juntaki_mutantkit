@@ -22,7 +22,7 @@ struct DryRunCommand: AsyncParsableCommand {
         var settings = try ConfigurationLoader.load(explicitPath: common.configPath, projectRoot: root)
         try overrides.apply(to: &settings)
 
-        try ConfigurationPreflight.run(settings)
+        try ConfigurationPreflight.run(settings, projectRoot: root)
 
         let scratch = root.appendingPathComponent(".mutantkit/dry-run")
         let manifestDumps = SwiftPMManifestDumps()
@@ -36,6 +36,14 @@ struct DryRunCommand: AsyncParsableCommand {
         // been proven to carry them (see `LocalPackageLayout.workspaceManager`).
         if layout.externalRoots.isEmpty { print(LocalPackageLayout.summary(of: layout)) }
 
+        // Same lock, same key, same place as `run` (`DestinationLock`), taken
+        // before the simulator is touched: a dry run against a destination a
+        // real `mutantkit run` already owns is the same contention the lock
+        // exists to prevent, and the loser must not boot anything first.
+        let runDirectory = root.appendingPathComponent(".mutantkit")
+        let (runLock, lockRoot) = try DestinationLock.acquire(context: resolution.context, runDirectory: runDirectory)
+        defer { runLock.release() }
+
         // Same preflight `run` performs before its baseline, and for the same
         // reasons: a simulator that cannot pass `bootstatus` should fail here,
         // cheaply and with an obvious cause, rather than surface as a confusing
@@ -48,30 +56,18 @@ struct DryRunCommand: AsyncParsableCommand {
             print("Simulator ready (\(simulatorPreparation.outcome.rawValue)): \(simulatorPreparation.name ?? "unknown device").")
         case .failed:
             // v0.5 Stable Contracts: diagnostics go to stderr, not stdout.
-            FileHandle.standardError.write(Data(
-                "Simulator \(simulatorPreparation.name ?? "(unknown)") did not pass bootstatus: \(simulatorPreparation.detail ?? "unknown failure").\n"
-                    .utf8
-            ))
+            StderrDiagnostics.note(
+                "Simulator \(simulatorPreparation.name ?? "(unknown)") did not pass bootstatus: \(simulatorPreparation.detail ?? "unknown failure")."
+            )
             throw ExitCode(MutantKitExit.operationalError)
         }
 
-        let runDirectory = root.appendingPathComponent(".mutantkit")
-        let lockRoot = runDirectory.appendingPathComponent("run-locks")
-        // Same lock namespace `run` uses: a dry run against a destination a
-        // real `mutantkit run` already owns is exactly the same resource
-        // contention the lock exists to prevent, not a different case.
-        let runLock = try RunIsolationLock.acquire(
-            projectRoot: root,
-            lockRoot: lockRoot,
-            destination: settings.project.destination ?? "auto"
-        )
-        defer { runLock.release() }
         let resourceSnapshot = ResourceSnapshot.capture(lockRoot: lockRoot)
         print("""
         \(resourceSnapshot.loadAverage1Minute.formatted(.number.precision(.fractionLength(2))))/\
         \(resourceSnapshot.loadAverage5Minute.formatted(.number.precision(.fractionLength(2))))/\
         \(resourceSnapshot.loadAverage15Minute.formatted(.number.precision(.fractionLength(2)))) load, \
-        \(resourceSnapshot.freeMemoryBytes.map { "\($0 / 1_048_576) MB free" } ?? "memory unknown")
+        \(resourceSnapshot.availableMemoryBytes.map { "\($0 / 1_048_576) MB available" } ?? "memory unknown")
         """)
 
         let workspaces = try LocalPackageLayout.workspaceManager(
@@ -92,8 +88,8 @@ struct DryRunCommand: AsyncParsableCommand {
                 // stdout — both lines here are the failure report itself
                 // (why it failed, and the exact command that failed), not
                 // separate success output, so both move together.
-                FileHandle.standardError.write(Data("Dry run build failed: \(failure.diagnosis)\n".utf8))
-                FileHandle.standardError.write(Data("\(failure.command.displayString)\n".utf8))
+                StderrDiagnostics.note("Dry run build failed: \(failure.diagnosis)")
+                StderrDiagnostics.note("\(failure.command.displayString)")
                 throw ExitCode(MutantKitExit.operationalError)
             }
 
@@ -107,15 +103,15 @@ struct DryRunCommand: AsyncParsableCommand {
             guard result.status == .passed else {
                 // v0.5 Stable Contracts: diagnostics go to stderr, not
                 // stdout — same reasoning as the build-failure case above.
-                FileHandle.standardError.write(Data("Dry run failed: \(result.status.rawValue) — \(result.diagnosis)\n".utf8))
-                FileHandle.standardError.write(Data("\(result.command.displayString)\n".utf8))
+                StderrDiagnostics.note("Dry run failed: \(result.status.rawValue) — \(result.diagnosis)")
+                StderrDiagnostics.note("\(result.command.displayString)")
                 throw ExitCode(MutantKitExit.operationalError)
             }
 
             // v0.5 Stable Contracts: diagnostics go to stderr, not stdout.
             let passed = Self.passedOutput(for: result.summary)
             print(passed.stdoutLine)
-            if let warning = passed.stderrWarning { FileHandle.standardError.write(Data(warning.utf8)) }
+            if let warning = passed.stderrWarning { StderrDiagnostics.write(warning) }
             print("Build: \(artifact.command.displayString)")
             print("Test:  \(result.command.displayString)")
             try? await workspaces.destroySandbox(sandbox)

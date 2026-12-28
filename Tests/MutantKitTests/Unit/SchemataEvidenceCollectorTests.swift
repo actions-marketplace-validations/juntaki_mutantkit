@@ -159,7 +159,7 @@ struct SchemataEvidenceCollectorTests {
     // MARK: - readTranscript
 
     private func withTranscriptFile<T>(_ contents: Data?, _ body: (URL) throws -> T) rethrows -> T {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("schemata-\(UUID().uuidString).bin")
+        let url = TestTemp.root.appendingPathComponent("schemata-\(UUID().uuidString).bin")
         if let contents {
             try? contents.write(to: url)
         }
@@ -184,9 +184,29 @@ struct SchemataEvidenceCollectorTests {
 
     @Test("readTranscript reports a missing file as an empty transcript, never a fabricated one")
     func readTranscriptReportsMissingFileAsEmpty() throws {
-        let missing = FileManager.default.temporaryDirectory.appendingPathComponent("missing-\(UUID().uuidString).bin")
+        let missing = TestTemp.root.appendingPathComponent("missing-\(UUID().uuidString).bin")
         let decoded = try SchemataEvidenceCollector.readTranscript(at: missing)
         #expect(decoded.records.isEmpty)
+    }
+
+    @Test("readTranscript throws for a path that exists but cannot be read, never reporting it as absent")
+    func readTranscriptThrowsForUnreadablePath() throws {
+        // A directory: unreadable as a file for every user, root included.
+        let directory = TestTemp.root.appendingPathComponent("unreadable-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        #expect(throws: (any Error).self) {
+            _ = try SchemataEvidenceCollector.readTranscript(at: directory)
+        }
+    }
+
+    @Test("readTranscript throws for a present but empty file: the runtime creates it only to write a record")
+    func readTranscriptThrowsForEmptyFile() {
+        _ = withTranscriptFile(Data()) { transcriptPath in
+            #expect(throws: SchemataEvidenceCollector.EmptyTranscript.self) {
+                _ = try SchemataEvidenceCollector.readTranscript(at: transcriptPath)
+            }
+        }
     }
 
     @Test("readTranscript throws for a present but malformed file, rather than silently reporting it empty")

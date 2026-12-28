@@ -84,6 +84,32 @@ func makeBaseline(passed: Bool = true, coverageMeasured: Bool = false, coverageR
     )
 }
 
+/// Hand-built test plans are always under the current identity scheme.
+/// Production code has no such default: every plan copy must carry the
+/// source plan's `identityVersion` explicitly.
+extension MutationPlan {
+    init(
+        planID: String,
+        createdAt: Date,
+        projectRoot: String,
+        toolchain: ToolchainFingerprint,
+        configurationHash: String,
+        sourceFileHashes: [String: String],
+        mutations: [MutationPoint],
+        skipped: [SkippedMutation],
+        operators: [OperatorDescriptor],
+        budgetInclusionReasons: [InclusionReason] = [],
+        planningHash: String? = nil
+    ) {
+        self.init(
+            planID: planID, createdAt: createdAt, projectRoot: projectRoot, toolchain: toolchain,
+            configurationHash: configurationHash, sourceFileHashes: sourceFileHashes, mutations: mutations,
+            skipped: skipped, operators: operators, budgetInclusionReasons: budgetInclusionReasons,
+            budgetSelection: budgetInclusionReasons.isEmpty ? .v1 : .v2, planningHash: planningHash, identityVersion: .current
+        )
+    }
+}
+
 func makePlan(
     mutations: [MutationPoint],
     skipped: [SkippedMutation] = [],
@@ -94,7 +120,7 @@ func makePlan(
         createdAt: Date(timeIntervalSince1970: 1_700_000_000),
         projectRoot: "/tmp/project",
         toolchain: makeToolchain(),
-        configurationHash: Configuration().configurationHash,
+        configurationHash: defaultConfigurationIdentity.configuration,
         sourceFileHashes: sourceFileHashes,
         mutations: mutations,
         skipped: skipped,
@@ -108,7 +134,7 @@ func makePlan(
         // *configuration* hash, and every compatibility check against a
         // default configuration would report a mismatch that says nothing
         // about the test's own subject.
-        planningHash: Configuration().planningHash
+        planningHash: defaultConfigurationIdentity.planning
     )
 }
 
@@ -145,7 +171,8 @@ let schemataFixtureBuildTarget = BuildTargetIdentity(projectIdentity: "proj", ta
 let schemataFixtureSourceEmbeddingID = SHA256Digest.of("artifact-abc")
 let schemataFixtureImageUUID = ImageUUID(rawValue: String(repeating: "aa", count: 16))!
 let schemataFixtureToken = SchemataSelectorToken(namespace: 42, localIndex: 3)
-let schemataFixtureMutationID = MutationID(rawValue: "mut_deadbeefdeadbeef")
+/// The ID of `makeAnchoredPoint()`, so the fixtures' proofs name the mutation they are verified against.
+let schemataFixtureMutationID = try! makeAnchoredPoint().id // swiftlint:disable:this force_try
 let schemataFixtureRunID = RunID()
 
 /// A real, self-consistent `SchemataBuildReceipt` naming exactly one
@@ -227,11 +254,12 @@ func makeInconsistentSchemataObservation() -> SchemataExecutionObservation {
 func makeSchemataConfirmationObservation(
     runID: RunID = RunID(), processID: Int32 = 5252, imageUUID: ImageUUID = schemataFixtureImageUUID,
     compilationUnitID: CompilationUnitID = schemataFixtureCompilationUnitID, includeHit: Bool = true,
-    duplicateStartup: Bool = false, duplicateHit: Bool = false
+    duplicateStartup: Bool = false, duplicateHit: Bool = false,
+    mutationID: MutationID = schemataFixtureMutationID, token: SchemataSelectorToken = schemataFixtureToken
 ) -> SchemataExecutionObservation {
     let startup = RuntimeStartupEvent(
         runID: runID, sourceEmbeddingID: schemataFixtureSourceEmbeddingID, compilationUnitID: compilationUnitID,
-        token: schemataFixtureToken, processID: processID, imageUUID: imageUUID, runtimeABIVersion: 3
+        token: token, processID: processID, imageUUID: imageUUID, runtimeABIVersion: 3
     )
     var records: [RuntimeEventRecord] = [.startup(startup)]
     if duplicateStartup {
@@ -242,26 +270,26 @@ func makeSchemataConfirmationObservation(
         // the runtime's own at-most-once contract.
         records.append(.startup(RuntimeStartupEvent(
             runID: runID, sourceEmbeddingID: schemataFixtureSourceEmbeddingID, compilationUnitID: compilationUnitID,
-            token: schemataFixtureToken, processID: processID, imageUUID: imageUUID, runtimeABIVersion: 3
+            token: token, processID: processID, imageUUID: imageUUID, runtimeABIVersion: 3
         )))
     }
     if includeHit {
         let hit = RuntimeHitEvent(
             runID: runID, sourceEmbeddingID: schemataFixtureSourceEmbeddingID, compilationUnitID: compilationUnitID,
-            token: schemataFixtureToken, processID: processID, sequence: 1, imageUUID: imageUUID, runtimeABIVersion: 3
+            token: token, processID: processID, sequence: 1, imageUUID: imageUUID, runtimeABIVersion: 3
         )
         records.append(.hit(hit))
         if duplicateHit {
             records.append(.hit(RuntimeHitEvent(
                 runID: runID, sourceEmbeddingID: schemataFixtureSourceEmbeddingID, compilationUnitID: compilationUnitID,
-                token: schemataFixtureToken, processID: processID, sequence: 2, imageUUID: imageUUID, runtimeABIVersion: 3
+                token: token, processID: processID, sequence: 2, imageUUID: imageUUID, runtimeABIVersion: 3
             )))
         }
     }
     return SchemataExecutionObservation(
         expectation: SchemataRunExpectation(
-            mutationID: schemataFixtureMutationID, compilationUnitID: schemataFixtureCompilationUnitID,
-            sourceEmbeddingID: schemataFixtureSourceEmbeddingID, selectorToken: schemataFixtureToken, runID: runID
+            mutationID: mutationID, compilationUnitID: schemataFixtureCompilationUnitID,
+            sourceEmbeddingID: schemataFixtureSourceEmbeddingID, selectorToken: token, runID: runID
         ),
         buildReceipt: makeSchemataFixtureReceipt(), transcript: RuntimeTranscript(protocolVersion: 3, records: records)
     )
@@ -465,17 +493,30 @@ func makeReport(
     results: [MutationResult],
     baselinePassed: Bool = true,
     coverageMeasured: Bool = false,
-    coverageReused: Bool = false
+    coverageReused: Bool = false,
+    // Default: the plan's own work unit plus whatever the fixture results were
+    // stamped with (`makeResult` defaults to a placeholder unit). Pass an
+    // explicit set to model a report whose recorded work units are strict.
+    resultWorkUnitIDs: [String]? = nil,
+    interruption: RunInterruption? = nil
 ) -> RunReport {
     RunReport(
         planID: plan.planID,
+        workUnitID: plan.workUnitID,
+        resultWorkUnitIDs: resultWorkUnitIDs ?? Array(Set([plan.workUnitID] + results.map(\.mutationRef.workUnitID))),
+        configurationHash: plan.configurationHash,
+        runtimeConfigurationHash: ContentHash.of("runtime"),
+        executionImplementationVersion: ExecutionImplementationVersion.current,
         startedAt: Date(timeIntervalSince1970: 1_700_000_000),
         finishedAt: Date(timeIntervalSince1970: 1_700_000_100),
         projectRoot: plan.projectRoot,
         toolchain: makeToolchain(),
         baseline: makeBaseline(passed: baselinePassed, coverageMeasured: coverageMeasured, coverageReused: coverageReused),
         ledger: makeLedger(results),
-        integrity: IntegrityChecker.check(plan: plan, ledger: makeLedger(results), baselinePassed: baselinePassed)
+        integrity: IntegrityChecker.check(
+            plan: plan, ledger: makeLedger(results), baselinePassed: baselinePassed, interruptedBy: interruption
+        ),
+        interruption: interruption
     )
 }
 
@@ -528,3 +569,12 @@ extension MutationPoint {
         )
     }
 }
+
+/// The default configuration always encodes; a failure here is a broken test fixture, not a test result.
+private let defaultConfigurationIdentity: (configuration: String, planning: String) = {
+    do {
+        return (try Configuration().configurationHash, try Configuration().planningHash)
+    } catch {
+        fatalError("default Configuration has no identity: \(error)")
+    }
+}()

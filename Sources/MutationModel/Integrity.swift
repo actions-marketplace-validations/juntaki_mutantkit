@@ -130,7 +130,7 @@ public enum IntegrityChecker {
                 ))
             }
 
-            let recomputed = point.recomputedID
+            let recomputed = point.recomputedID(under: plan.identityVersion)
             if recomputed != point.id {
                 violations.append(IntegrityViolation(
                     kind: .unstableMutationID,
@@ -143,14 +143,16 @@ public enum IntegrityChecker {
             }
         }
 
-        // Under `budget.selection: v2`, the budget-selection schema contract requires exactly one
-        // `InclusionReason` per selected mutant — never zero, never two, and
-        // never one pointing at a mutant that isn't actually in the plan
-        // (which would mean it was orphaned by a stage that filtered
-        // `mutations` without filtering `budgetInclusionReasons` to match).
-        if !plan.budgetInclusionReasons.isEmpty {
-            let mutationIDs = Set(plan.mutations.map(\.id))
-            let reasonIDs = plan.budgetInclusionReasons.map(\.mutationID)
+        // Under `budget.selection: v2` the budget-selection schema contract
+        // requires exactly one `InclusionReason` per selected mutant — never
+        // zero (including a plan whose reasons were all deleted), never two,
+        // and never one pointing at a mutant that is not in the plan. The
+        // policy is the plan's recorded `budgetSelection`, not "reasons are
+        // non-empty". A non-v2 plan must carry no reasons at all.
+        let mutationIDs = Set(plan.mutations.map(\.id))
+        let reasonIDs = plan.budgetInclusionReasons.map(\.mutationID)
+        switch plan.budgetSelection {
+        case .v2:
             if Set(reasonIDs) != mutationIDs || reasonIDs.count != mutationIDs.count {
                 violations.append(IntegrityViolation(
                     kind: .countMismatch,
@@ -158,6 +160,16 @@ public enum IntegrityChecker {
                     Plan has \(plan.mutations.count) selected mutation(s) but \
                     \(plan.budgetInclusionReasons.count) budgetInclusionReasons record(s) — these must \
                     match exactly one-to-one under budget.selection: v2.
+                    """
+                ))
+            }
+        case .v1:
+            if !reasonIDs.isEmpty {
+                violations.append(IntegrityViolation(
+                    kind: .countMismatch,
+                    detail: """
+                    Plan records budget selection v1 but carries \(reasonIDs.count) budgetInclusionReasons \
+                    record(s); only budget.selection: v2 produces them.
                     """
                 ))
             }
@@ -198,6 +210,7 @@ public enum IntegrityChecker {
         plan: MutationPlan,
         ledger: ResultLedger<MutationResult>,
         baselinePassed: Bool,
+        baselineDiagnosis: String? = nil,
         interruptedBy interruption: RunInterruption? = nil
     ) -> IntegrityReport {
         var violations = validatePlan(plan)
@@ -205,7 +218,8 @@ public enum IntegrityChecker {
         if !baselinePassed {
             violations.append(IntegrityViolation(
                 kind: .baselineMismatch,
-                detail: "The unmutated baseline did not pass. No mutant outcome can be trusted against it."
+                detail: baselineDiagnosis
+                    ?? "The unmutated baseline did not pass. No mutant outcome can be trusted against it."
             ))
         }
 
@@ -235,13 +249,16 @@ public enum IntegrityChecker {
         // Invariant: planned = classified + skipped. A planned mutation that
         // silently vanished is exactly the failure mode we refuse to tolerate.
         let unfinished = plannedIDs.subtracting(resultIDs).sorted()
-        if let interruption, !unfinished.isEmpty {
+        if !baselinePassed, ledger.mutationIDs.isEmpty {
+            // A red baseline stops the run before any mutant is attempted; the
+            // baselineMismatch above is the one violation that says why nothing ran.
+        } else if let interruption, !unfinished.isEmpty {
             // One line instead of one per mutant. Still a violation, so the
             // score stays withheld and the partial report cannot pass as complete.
             violations.append(IntegrityViolation(
                 kind: .plannedMutationWithoutResult,
                 detail: "\(unfinished.count) of \(plannedIDs.count) planned mutants did not run "
-                    + "(interrupted by \(interruption.signal)).",
+                    + "(interrupted by \(interruption.cause)).",
                 unfinishedMutationIDs: unfinished
             ))
         } else {

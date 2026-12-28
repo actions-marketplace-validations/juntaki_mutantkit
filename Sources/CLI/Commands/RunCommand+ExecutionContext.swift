@@ -1,4 +1,5 @@
 import AppleBuildAdapters
+import ArgumentParser
 import Foundation
 import MutationExecution
 import MutationModel
@@ -30,49 +31,25 @@ extension RunCommand {
     struct RunConfiguration {
         let resolved: Configuration
         let asConfigured: Configuration
+        /// Mutant limits the plan may have been made under besides
+        /// `asConfigured`'s; see `runConfiguration`.
+        var otherMaxMutants: [Int?] = []
     }
 
-    /// Acquires `RunIsolationLock` for this run and returns the lock root
-    /// `run()` also needs for `ResourceSnapshot.capture(lockRoot:)` right
-    /// afterward — pulled out of `run()` itself purely to keep that
-    /// already-large function's own body under this project's
-    /// `function_body_length` limit.
-    ///
-    /// Independent MutantKit processes are not allowed to compete for the
-    /// same project/destination. Real-project validation demonstrated that
-    /// severe resource contention and shared simulator pressure can change
-    /// a mutant's observable failure mode (crash vs timeout), which
-    /// changes scoring if the two processes are allowed to interfere.
-    /// Internal workers remain allowed: they share this one owning process
-    /// and therefore this one lock.
-    ///
-    /// Acquired before simulator preparation, not after: a codex review
-    /// found the original ordering booted/prepared the simulator *before*
-    /// this lock, so two independent processes racing for the same
-    /// destination could both boot/prepare it concurrently — CoreSimulator
-    /// contention, one process's environment changes bleeding into the
-    /// other's — before either noticed the collision. Lock first means a
-    /// losing process fails here, before it has touched the simulator at
-    /// all.
-    ///
-    /// Keyed on the *resolved* destination, not the raw config string: two
-    /// `mutantkit.yml`s that spell the same physical simulator differently
-    /// — destination unset (implicit "auto") in one, an explicit
-    /// `platform=iOS Simulator,name=iPhone 17 Pro` in the other, both
-    /// resolving to the same booted device — would otherwise take
-    /// different lock keys and race that one simulator concurrently,
-    /// exactly what this lock exists to prevent. `resolvedDestination`
-    /// already pins that answer once, before `run()` calls this (see
-    /// `AppleAdapterFactory.resolve`); reusing it here means "same device"
-    /// and "same lock key" are the same fact, not two facts that can drift
-    /// apart.
-    static func acquireRunLock(
-        root: URL, resolution: AppleAdapterFactory.Resolution, configuredDestination: String?, runDirectory: URL
-    ) throws -> (lock: RunIsolationLock, lockRoot: URL) {
-        let destinationIdentity = Self.lockIdentity(for: resolution.adapter, configuredDestination: configuredDestination)
-        let lockRoot = runDirectory.appendingPathComponent("run-locks")
-        let lock = try RunIsolationLock.acquire(projectRoot: root, lockRoot: lockRoot, destination: destinationIdentity)
-        return (lock, lockRoot)
+    /// The adapter, rebuilt for the run's sandbox layout: laid out once,
+    /// here, and handed to every sandbox of the run, it is the project plus
+    /// every local package outside it that the build reads.
+    static func resolveAdapterAndLayout(
+        settings: Configuration, root: URL, runDirectory: URL
+    ) async throws -> AppleAdapterFactory.Resolution {
+        let manifestDumps = SwiftPMManifestDumps()
+        let resolution = try await LocalPackageLayout.resolve(
+            AppleAdapterFactory.resolve(configuration: settings, in: root, manifestDumps: manifestDumps),
+            configuration: settings, projectRoot: root,
+            scratchRoot: runDirectory.appendingPathComponent("sandboxes"), manifestDumps: manifestDumps
+        )
+        print("Project: \(resolution.detection.kind.rawValue) — \(resolution.detection.reason)")
+        return resolution
     }
 
     /// The outcome of `provisionSimulatorWorkerPoolIfNeeded`: a
@@ -100,8 +77,7 @@ extension RunCommand {
     /// parallelize otherwise).
     static func provisionSimulatorWorkerPoolIfNeeded(
         resolution: AppleAdapterFactory.Resolution,
-        configuration: Configuration,
-        projectRoot: URL
+        configuration: Configuration
     ) async -> SimulatorWorkerPoolProvision {
         let workers = configuration.execution.resolvedWorkerCount()
         guard configuration.execution.simulatorPool,
@@ -115,18 +91,17 @@ extension RunCommand {
             return SimulatorWorkerPoolProvision(resolution: resolution, cleanup: {})
         }
 
-        // A fresh pool instance is fine here even though `projectAdapter`
-        // owns its own, separate one internally: provisioning only ever
-        // lists/clones/boots/deletes real `simctl` devices, which is
-        // global machine state every `SimulatorPool` instance observes
-        // identically — the exclusive-*leasing* invariant `SimulatorPool`
-        // otherwise guarantees is a property of one actor instance's own
-        // in-memory bookkeeping, not something provisioning needs at all
-        // (nothing here is leased).
-        let provisioningPool = SimulatorPool(workingDirectory: projectRoot)
-        let orphans = await provisioningPool.cleanupOrphanClones()
-        if !orphans.isEmpty {
-            print("Simulator pool: cleaned up \(orphans.count) orphaned clone(s) left by a previous interrupted run.")
+        // The run's own pool: provisioning reserves devices in the same state the run's leases
+        // are granted from, and the rebuilt adapter below keeps leasing from this very pool.
+        guard let provisioningPool = projectAdapter.simulators else {
+            return SimulatorWorkerPoolProvision(resolution: resolution, cleanup: {})
+        }
+        let recovery = await provisioningPool.recoverAbandonedClones()
+        if !recovery.deleted.isEmpty {
+            print("Simulator pool: cleaned up \(recovery.deleted.count) clone(s) left by a previous interrupted run.")
+        }
+        if !recovery.failures.isEmpty {
+            StderrDiagnostics.warning("could not recover abandoned simulator clone(s): \(recovery.failures.joined(separator: "; "))")
         }
 
         let devices: [SimulatorDevice]
@@ -153,24 +128,22 @@ extension RunCommand {
         }
 
         let newAdapter = AppleAdapterFactory.adapter(
-            for: resolution.detection,
+            for: resolution.context,
             configuration: configuration,
-            projectRoot: projectRoot,
-            resolvedDestination: projectAdapter.resolvedDestination,
             workerDevicesByWorkspace: devicesByWorkspace,
-            sandboxLayout: resolution.sandboxLayout
+            sandboxLayout: resolution.sandboxLayout,
+            simulators: provisioningPool
         )
 
         return SimulatorWorkerPoolProvision(
             resolution: AppleAdapterFactory.Resolution(
-                adapter: newAdapter, detection: resolution.detection, sandboxLayout: resolution.sandboxLayout
+                adapter: newAdapter, context: resolution.context, sandboxLayout: resolution.sandboxLayout
             ),
             cleanup: {
                 let failures = await provisioningPool.releaseWorkerPool(devices, base: baseDevice)
+                await provisioningPool.endCloneSession()
                 if !failures.isEmpty {
-                    FileHandle.standardError.write(Data(
-                        "warning: could not delete simulator clone(s): \(failures.joined(separator: ", "))\n".utf8
-                    ))
+                    StderrDiagnostics.warning("could not delete simulator clone(s): \(failures.joined(separator: ", "))")
                 }
             }
         )
@@ -196,10 +169,11 @@ extension RunCommand {
     /// had already built would date the run by whichever mutant happened to
     /// be in flight when it ran.
     func prepareRunExecutionContext(
-        root: URL, settings: RunConfiguration, loadedPlan: MutationPlan,
-        resolution: AppleAdapterFactory.Resolution, runDirectory: URL, noResume: Bool
-    ) async -> RunExecutionContext {
-        let toolchainProbe = await ToolchainProbe.fingerprint(
+        settings: RunConfiguration, loadedPlan: MutationPlan,
+        resolution: AppleAdapterFactory.Resolution, inputClosure: SandboxInputClosure, runDirectory: URL, noResume: Bool
+    ) async throws -> RunExecutionContext {
+        let root = resolution.context.projectRoot
+        let toolchainProbe = try await ToolchainProbe.fingerprint(
             workingDirectory: root, resolvedDestination: (resolution.adapter as? XcodeBuildProjectAdapter)?.resolvedDestination
         )
         let toolchain = toolchainProbe.fingerprint
@@ -212,7 +186,9 @@ extension RunCommand {
         // report a spurious mismatch purely because a profile was chosen,
         // with the user's actual `mutantkit.yml` unchanged between
         // planning and running.
-        for issue in PlanCompatibilityValidator.check(loadedPlan, against: settings.asConfigured, toolchain: toolchain) {
+        for issue in PlanCompatibilityValidator.check(
+            loadedPlan, against: settings.asConfigured, toolchain: toolchain, otherMaxMutants: settings.otherMaxMutants
+        ) {
             print(issue.description)
         }
         let settings = settings.resolved
@@ -222,16 +198,13 @@ extension RunCommand {
         // and both caches below all hash this value; `nil` (an input that
         // cannot be read, or a toolchain identity that cannot be trusted)
         // disables all three, and the reason is printed once here.
+        let inputState = await Self.runInputState(
+            root: root, closure: inputClosure,
+            toolchainCacheIdentityComplete: toolchainProbe.identityEvidenceComplete,
+            planProjectRelativePath: Self.projectRelativePath(of: URL(fileURLWithPath: plan), in: root)
+        )
         let identities = Self.runIdentities(
-            inputState: await Self.runInputState(
-                root: root, layout: resolution.sandboxLayout ?? .projectOnly(root),
-                scratchRoots: [
-                    runDirectory.appendingPathComponent("sandboxes"),
-                    runDirectory.appendingPathComponent("schemata-sandboxes")
-                ],
-                toolchainCacheIdentityComplete: toolchainProbe.identityEvidenceComplete
-            ),
-            configuration: settings, toolchain: toolchain, workUnitID: loadedPlan.workUnitID
+            inputState: inputState, configuration: settings, toolchain: toolchain, workUnitID: loadedPlan.workUnitID
         )
 
         // Keyed by work unit and by everything the checkpoint's cached
@@ -245,17 +218,31 @@ extension RunCommand {
         // mattered in practice.
         let fingerprint = identities.checkpoint
 
-        let checkpointURL = fingerprint.map {
-            runDirectory.appendingPathComponent("checkpoint-\(loadedPlan.workUnitID)-\($0.shortDigest).jsonl")
-        } ?? runDirectory.appendingPathComponent("checkpoint-\(loadedPlan.workUnitID)-unfingerprinted.jsonl")
-        if noResume || fingerprint == nil {
-            try? FileManager.default.removeItem(at: checkpointURL)
-        }
         let verificationPolicy = MutationVerdictVerifier.VerdictVerificationPolicy(settings.execution)
-        let checkpoints = CheckpointStore(url: checkpointURL, policy: verificationPolicy)
+        let checkpoints = try Self.openCheckpoint(
+            runDirectory: runDirectory, workUnitID: loadedPlan.workUnitID, fingerprint: fingerprint,
+            noResume: noResume, policy: verificationPolicy
+        )
         let alreadyDone = (try? await checkpoints.completedIDs(plan: loadedPlan).count) ?? 0
         if alreadyDone > 0 {
             print("Resuming: \(alreadyDone) of \(loadedPlan.mutations.count) mutants already recorded.")
+        }
+        if fingerprint != nil, let inputState {
+            let record = (try? RunContextProbe.checkpointComponents(
+                inputState: inputState, configuration: settings, toolchain: toolchain, workUnitID: loadedPlan.workUnitID
+            )).map(CheckpointInputsRecord.init)
+            if let record {
+                if alreadyDone == 0, !noResume, let stale = await Self.unreachableCheckpoint(
+                    runDirectory: runDirectory, workUnitID: loadedPlan.workUnitID, current: checkpoints.fileURL,
+                    plan: loadedPlan, policy: verificationPolicy
+                ) {
+                    let changes = CheckpointInputsRecord.read(forCheckpoint: stale.url)?.changes(to: record) ?? []
+                    print(CheckpointInputsRecord.notResumingNotice(
+                        staleCheckpoint: stale.url, recorded: stale.recorded, savedAt: stale.savedAt, changes: changes
+                    ))
+                }
+                try? record.write(forCheckpoint: checkpoints.fileURL)
+            }
         }
 
         // Per-test coverage attribution is the single most expensive baseline
@@ -320,6 +307,29 @@ extension RunCommand {
         let resultCacheDigest: String?
     }
 
+    /// The closure of what the run's sandboxes carry, captured once against
+    /// the sources `plan` was made from. An edit between planning and now (or
+    /// a planned source the sandbox copy would not carry) is an operational
+    /// error on stderr, not a silently different tree.
+    static func captureInputClosure(
+        resolution: AppleAdapterFactory.Resolution, plan: MutationPlan, runDirectory: URL
+    ) throws -> SandboxInputClosure {
+        do {
+            return try SandboxInputClosure.capture(
+                context: resolution.context,
+                layout: resolution.sandboxLayout ?? .projectOnly(resolution.context.projectRoot),
+                plannedFileHashes: plan.sourceFileHashes,
+                scratchRoots: [
+                    runDirectory.appendingPathComponent("sandboxes"),
+                    runDirectory.appendingPathComponent("schemata-sandboxes")
+                ]
+            )
+        } catch {
+            StderrDiagnostics.note("The sandbox inputs cannot be captured: \(error)")
+            throw ExitCode(MutantKitExit.operationalError)
+        }
+    }
+
     /// The run's input state, or `nil` with the reason printed once.
     ///
     /// Not computed at all when the toolchain identity is already known to
@@ -327,9 +337,9 @@ extension RunCommand {
     /// worktree and package walks are the slow part.
     static func runInputState(
         root: URL,
-        layout: SandboxLayout,
-        scratchRoots: [URL],
+        closure: SandboxInputClosure,
         toolchainCacheIdentityComplete: Bool,
+        planProjectRelativePath: String? = nil,
         processRunner: RunContextProbe.ProcessRunner = RunContextProbe.defaultProcessRunner
     ) async -> RunInputState? {
         guard toolchainCacheIdentityComplete else {
@@ -339,9 +349,15 @@ extension RunCommand {
         do {
             // The project's `mutantkit.yml` is keyed as the parsed configuration, per identity scope, not
             // as bytes: editing `workers` or `budget` must not discard a coverage map they cannot affect.
+            //
+            // The plan file the run executes is left out too. `mutantkit plan` writes it into the project
+            // root, where it is an untracked file, so a re-plan with another budget would otherwise change
+            // the digest and throw away a coverage map the plan cannot affect. It reaches the checkpoint
+            // through the work unit ID, and neither cache keys on which mutants were planned.
+            let excluded = Set([ConfigurationLoader.fileName] + [planProjectRelativePath].compactMap { $0 })
             return try await RunInputState.compute(
-                projectRoot: root, layout: layout, scratchRoots: scratchRoots,
-                excludingProjectRelativePaths: [ConfigurationLoader.fileName], processRunner: processRunner
+                projectRoot: root, closure: closure,
+                excludingProjectRelativePaths: excluded, processRunner: processRunner
             )
         } catch {
             // Printed, not swallowed: "no cache this run" is a real slowdown
@@ -352,6 +368,15 @@ extension RunCommand {
             print("\(error)")
             return nil
         }
+    }
+
+    /// `file`'s path relative to `root`, or `nil` when it is not inside the project root.
+    static func projectRelativePath(of file: URL, in root: URL) -> String? {
+        let filePath = file.resolvingSymlinksInPath().standardizedFileURL.path
+        let rootPath = root.resolvingSymlinksInPath().standardizedFileURL.path
+        let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+        guard filePath.hasPrefix(prefix) else { return nil }
+        return String(filePath.dropFirst(prefix.count))
     }
 
     static func runIdentities(
@@ -368,26 +393,13 @@ extension RunCommand {
         let checkpoint = try? RunContextProbe.compute(
             inputState: inputState, configuration: configuration, toolchain: toolchain, workUnitID: workUnitID
         )
-        // "coverageProfileCache4": the input state now covers local
-        // packages outside the project. An entry keyed under the previous
-        // scheme was computed without them, so for a project that loads
-        // such a package it may describe other package contents; none is
-        // reused. Earlier bumps: "3" when the tool identity this digest is
-        // computed over changed (`IdentityScope.toolIdentityComponents`),
-        // "2" when its configuration scope did
-        // (`IdentityScope.coverageAttribution`).
+        // The purpose tags only keep the two caches' keys apart. A change in how
+        // observations are gathered or trusted bumps
+        // `ExecutionImplementationVersion` (see `RunContextProbe.ProducerIdentity`).
         let coverage = try? RunContextProbe.computeContextDigest(
             inputState: inputState, configuration: configuration, toolchain: toolchain,
             purpose: "coverageProfileCache4", identityScope: .coverageAttribution
         )
-        // "resultCache3", for the same reason as "coverageProfileCache4".
-        // "resultCache2" was the bump that stopped results classified before
-        // `ResultClassifier` required proven activation (see
-        // `unprovenActivation`) from re-entering a score: the cache's own
-        // store-time gate never checks `activationEvidence`. Any future
-        // change to what makes a `MutationResult` trustworthy enough to cache
-        // must bump this tag again, because the cache has no other way to
-        // know which rules produced an entry it is asked to reuse.
         let result = try? RunContextProbe.computeContextDigest(
             inputState: inputState, configuration: configuration, toolchain: toolchain, purpose: "resultCache3"
         )
@@ -420,15 +432,48 @@ extension RunCommand {
             workUnitID: plan.workUnitID,
             startedAt: Date(),
             resolvedDestination: (context.resolution.adapter as? XcodeBuildProjectAdapter)?.resolvedDestination,
-            scheme: context.settings.project.scheme,
+            scheme: context.resolution.context.scheme,
+            schemeSource: context.resolution.context.schemeSource,
             testTargets: context.settings.tests.targets,
             extraTestArguments: context.settings.tests.extraArguments,
             mutantTimeoutSeconds: context.settings.timeouts.mutant.resolve(baselineDuration: baselineDuration),
             baselineTimeoutSeconds: context.settings.timeouts.baselineSeconds,
             toolchain: context.toolchain,
-            configurationHash: context.settings.configurationHash,
+            configurationHash: try context.settings.configurationHash,
             resourceSnapshot: context.resourceSnapshot,
-            simulatorPreparation: context.simulatorPreparation
+            simulatorPreparation: context.simulatorPreparation,
+            jobBudget: JobBudget(execution: context.settings.execution)
         ).write(to: url)
+    }
+}
+
+extension RunCommand {
+    /// The run's configuration: loaded, overridden from the command line, and worker-budgeted. Parallel workers
+    /// share one descriptor table (pipes, plus cgroup and pidfd handles on Linux), so they are sized to the limit
+    /// this run has before anything copies the configuration (the adapter keeps its own copy, and coverage slots
+    /// read `coverageWorkers` from it; simulator provisioning comes later too).
+    func loadedSettings(projectRoot root: URL) throws -> Configuration {
+        var settings = try ConfigurationLoader.load(explicitPath: common.configPath, projectRoot: root)
+        try overrides.apply(to: &settings)
+        Self.budgetWorkers(&settings, softLimit: FileDescriptorBudget.Host.live.read()?.soft)
+        return settings
+    }
+
+    /// Caps the run's workers to the number of mutants it will execute: a worker beyond that never gets a mutant
+    /// but still prepares a sandbox. Settings only; verdicts and the configuration hash (which ignores workers)
+    /// are unaffected. Says so on stderr when it had to.
+    static func capWorkersToMutantCount(_ settings: inout Configuration, mutantCount: Int) {
+        let requested = settings.execution.resolvedWorkerCount()
+        let cap = max(1, mutantCount)
+        guard requested > cap else { return }
+        settings.execution.workers = cap
+        StderrDiagnostics.note("Running \(mutantCount) mutant(s); reduced workers \(requested) -> \(cap).")
+    }
+
+    /// Caps the run's parallelism to the open-file limit, saying so on stderr when it had to.
+    static func budgetWorkers(_ settings: inout Configuration, softLimit: UInt64?) {
+        if let note = FileDescriptorBudget.applyBudget(to: &settings.execution, softLimit: softLimit) {
+            StderrDiagnostics.note(note)
+        }
     }
 }

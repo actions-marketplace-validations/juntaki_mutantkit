@@ -1,5 +1,9 @@
+import AppleBuildAdapters
 import Foundation
+import MutationExecution
 import MutationModel
+import Reporting
+import SwiftFrontend
 import Testing
 
 /// The whole pipeline against a real Swift package: plan, sandbox, apply, build,
@@ -55,7 +59,9 @@ struct SwiftPackageMacOSAcceptanceTests {
         let run = try self.run()
 
         #expect(run.report.baseline.passed)
-        #expect(run.report.baseline.testSummary?.total == 4)
+        // 4 Swift Testing tests in PricingTests plus the XCTest case in
+        // PricingXCTestTests, which the xunit report now records too.
+        #expect(run.report.baseline.testSummary?.total == 5)
 
         let integrity = run.report.integrity
         #expect(integrity.violations.isEmpty, "\(integrity.violations.map(\.detail))")
@@ -152,19 +158,39 @@ struct SwiftPackageMacOSAcceptanceTests {
 
     /// "Hash differs → activated" only means something if "hash differs" never
     /// happens on its own. Three independent sandboxes, same unmutated source,
-    /// same configuration — if the toolchain embedded anything sandbox-specific
+    /// same build settings — if the toolchain embedded anything sandbox-specific
     /// (a timestamp, an absolute path of different length, a UUID unrelated to
     /// code), this is where it would show up as a false "activated" on every
     /// mutant, silently, since a real mutation always changes the hash too and
     /// the two causes are indistinguishable from a single run.
+    ///
+    /// The first sandbox is the shared run's own baseline, so the hash the
+    /// pipeline reports is one of the three; the other two only build the
+    /// baseline, which is all this claim reads.
     @Test("Building the same source three times in separate sandboxes yields the same hash")
-    func baselineHashIsRepeatableAcrossSandboxes() throws {
-        let hashes = try (0 ..< 3).map { _ -> String in
-            let run = try Acceptance.planAndRun(fixture: "SwiftPackageMacOS", configuration: Self.configuration)
-            defer { run.cleanUp() }
-            return try #require(run.report.baseline.buildProductHash, "baseline hash missing")
+    func baselineHashIsRepeatableAcrossSandboxes() async throws {
+        var hashes = [try #require(try run().report.baseline.buildProductHash, "baseline hash missing")]
+        for _ in 0 ..< 2 {
+            hashes.append(try await Self.baselineHashInFreshSandbox())
         }
         #expect(Set(hashes).count == 1, "\(hashes)")
+    }
+
+    /// The sandbox sits where `run` puts its own, under a staged copy named
+    /// like the shared run's: the hash is path-independent only across sandbox
+    /// paths of the same length.
+    private static func baselineHashInFreshSandbox() async throws -> String {
+        let staged = try Acceptance.stageFixture("SwiftPackageMacOS")
+        defer { try? FileManager.default.removeItem(at: staged) }
+        // Spelled as the `mutantkit` process derives its project root from its working directory.
+        let directory = URL(fileURLWithPath: try #require(CanonicalPath.resolve(staged.path))).standardizedFileURL
+        let workspaces = try WorkspaceManager(
+            projectRoot: directory, scratchRoot: directory.appendingPathComponent(".mutantkit/sandboxes")
+        )
+        let sandbox = try await workspaces.createSandbox(id: "baseline")
+        let adapter = SwiftPackageMacOSAdapter(configuration: Configuration())
+        let baseline = try await adapter.buildBaseline(in: sandbox.workspaceRoot)
+        return try #require(baseline.productHash, "baseline hash missing")
     }
 
     /// `verify` is the cheap pre-flight that catches a stale plan before an hour of
@@ -189,5 +215,121 @@ struct SwiftPackageMacOSAcceptanceTests {
         let stale = try Acceptance.run(["verify", "--plan", "plan.json"], in: directory)
         #expect(stale.exitCode != 0)
         #expect(stale.output.contains("changed since planning"))
+    }
+
+    /// A limit given to `run`, on a plan made without one, executes the mutants
+    /// `plan --max-mutants` would have chosen and accounts for the others.
+    @Test("run --max-mutants executes only that many mutants of the plan")
+    func runHonoursMaxMutants() throws {
+        let dir = try Acceptance.stageFixture("SwiftPackageMacOS")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try Data(Self.configuration.utf8).write(to: dir.appendingPathComponent("mutantkit.yml"), options: .atomic)
+
+        let plan = try Acceptance.run(["plan", "--output", "plan.json"], in: dir)
+        #expect(plan.exitCode == 0, "\(plan.output)")
+        let budgeted = try Acceptance.run(["plan", "--max-mutants", "2", "--output", "budgeted.json"], in: dir)
+        #expect(budgeted.exitCode == 0, "\(budgeted.output)")
+
+        let execution = try Acceptance.run(["run", "--plan", "plan.json", "--max-mutants", "2"], in: dir)
+        #expect(execution.exitCode == 0, "\(execution.output)")
+        #expect(!execution.output.contains("plan.planningHash"), "\(execution.output)")
+
+        let report = try MutationPlan.decoder().decode(
+            RunReport.self, from: Data(contentsOf: dir.appendingPathComponent(".mutantkit/report.json"))
+        )
+        let expected = try MutationPlan.decode(from: Data(contentsOf: dir.appendingPathComponent("budgeted.json")))
+        #expect(Set(report.results.map(\.id)) == Set(expected.mutations.map(\.id)))
+        #expect(report.integrity.discovered == 7)
+        #expect(report.integrity.planned == 2)
+        #expect(report.integrity.explicitlySkipped == 5)
+
+        let trust = try Acceptance.run(["trust", "--report", ".mutantkit/report.json"], in: dir)
+        #expect(trust.exitCode == 0, "\(trust.output)")
+        let history = try RunHistoryStore(root: dir.appendingPathComponent(".mutantkit/history")).load()
+        #expect(history.map(\.scope) == [.partial])
+    }
+}
+
+/// One sandbox reused for every mutant of a file, the way `execution.incrementalBuild` runs: apply, build, restore.
+/// The Swift driver on Linux compared whole-second modification times, so a mutant written in the same second as the
+/// previous one was not recompiled and its tests ran against the previous mutant's product: the product
+/// differed from the baseline, so it read as an activated mutant.
+@Suite(
+    "Acceptance: incremental rebuilds in a reused sandbox", .enabled(if: Acceptance.isEnabled), .serialized,
+    .subprocessExclusive
+)
+struct IncrementalRebuildAcceptanceTests {
+    private static let source = """
+    public func firstAbove(_ q: [Int], _ limit: Int) -> Int? {
+        var i = 0
+        while i < q.count && q[i] <= limit { i += 1 }
+        return i < q.count ? i : nil
+    }
+
+    """
+
+    private static func writeFixture(to root: URL) throws {
+        let fileManager = FileManager.default
+        try fileManager.createDirectory(at: root.appendingPathComponent("Sources/Loop"), withIntermediateDirectories: true)
+        try fileManager.createDirectory(at: root.appendingPathComponent("Tests/LoopTests"), withIntermediateDirectories: true)
+        try """
+        // swift-tools-version:5.9
+        import PackageDescription
+        let package = Package(
+            name: "Loop",
+            targets: [.target(name: "Loop"), .testTarget(name: "LoopTests", dependencies: ["Loop"])]
+        )
+        """.write(to: root.appendingPathComponent("Package.swift"), atomically: true, encoding: .utf8)
+        try source.write(to: root.appendingPathComponent("Sources/Loop/Loop.swift"), atomically: true, encoding: .utf8)
+        try """
+        import Loop
+        import XCTest
+
+        final class LoopTests: XCTestCase {
+            func testFirstAbove() { XCTAssertNil(firstAbove([1], 5)) }
+        }
+        """.write(to: root.appendingPathComponent("Tests/LoopTests/LoopTests.swift"), atomically: true, encoding: .utf8)
+    }
+
+    @Test("Alternating two mutants of one line, every build carries the mutant just written")
+    func everyBuildCarriesTheMutantJustWritten() async throws {
+        let base = TestTemp.root.appendingPathComponent("incremental-rebuild-\(UUID().uuidString)")
+        let projectRoot = base.appendingPathComponent("project")
+        try Self.writeFixture(to: projectRoot)
+        let workspaces = try WorkspaceManager(projectRoot: projectRoot, scratchRoot: base.appendingPathComponent("scratch"))
+        let sandbox = try await workspaces.createSandbox(id: "worker")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let adapter = SwiftPackageMacOSAdapter(configuration: Configuration())
+        let file = "Sources/Loop/Loop.swift"
+        let points = try discover(Self.source, path: file, using: Operators.relational)
+        let tightened = try #require(points.first { $0.line == 3 && $0.originalText == "<=" && $0.replacementText == "<" })
+        let loosened = try #require(points.first { $0.line == 3 && $0.originalText == "<" && $0.replacementText == "<=" })
+
+        let baseline = try await adapter.buildBaseline(in: sandbox.workspaceRoot)
+        let fileURL = try workspaces.resolveSourceURL(in: sandbox, relativePath: file)
+        var hashes: [MutationID: [String?]] = [:]
+        for _ in 0 ..< 5 {
+            for point in [tightened, loosened] {
+                let applied = try MutationApplication.applyInPlace(point, fileAt: fileURL)
+                let artifact = try await adapter.buildMutant(applied, in: sandbox.workspaceRoot)
+                hashes[point.id, default: []].append(artifact.productHash)
+                try await workspaces.restoreFile(relativePath: file, in: sandbox)
+            }
+        }
+        // The same mutant built twice in a row compiles to a byte-identical object, which the compiler leaves in
+        // place: the build must still be shown to have compiled the file, not fail as unproven.
+        for _ in 0 ..< 2 {
+            let applied = try MutationApplication.applyInPlace(tightened, fileAt: fileURL)
+            let artifact = try await adapter.buildMutant(applied, in: sandbox.workspaceRoot)
+            hashes[tightened.id, default: []].append(artifact.productHash)
+            try await workspaces.restoreFile(relativePath: file, in: sandbox)
+        }
+
+        let tightenedHashes = Set(hashes[tightened.id] ?? [])
+        let loosenedHashes = Set(hashes[loosened.id] ?? [])
+        #expect(tightenedHashes.count == 1, "every build of the same mutant is the same product: \(hashes)")
+        #expect(loosenedHashes.count == 1, "every build of the same mutant is the same product: \(hashes)")
+        #expect(tightenedHashes.isDisjoint(with: loosenedHashes), "no build kept the other mutant: \(hashes)")
+        #expect(!tightenedHashes.union(loosenedHashes).contains(baseline.productHash))
     }
 }

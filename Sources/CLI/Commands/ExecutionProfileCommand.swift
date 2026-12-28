@@ -45,15 +45,15 @@ struct ExecutionProfileCommand: AsyncParsableCommand {
         let root = common.resolvedProjectRoot
         var settings = try ConfigurationLoader.load(explicitPath: common.configPath, projectRoot: root)
         try overrides.apply(to: &settings)
-        try ConfigurationPreflight.run(settings)
+        try ConfigurationPreflight.run(settings, projectRoot: root)
 
         let planURL = URL(fileURLWithPath: plan)
         guard FileManager.default.fileExists(atPath: planURL.path) else {
             // v0.5 Stable Contracts: diagnostics go to stderr, not stdout.
-            FileHandle.standardError.write(Data("No plan at \(planURL.path). Run `mutantkit plan` first.\n".utf8))
+            StderrDiagnostics.note("No plan at \(planURL.path). Run `mutantkit plan` first.")
             throw ExitCode(MutantKitExit.operationalError)
         }
-        let loadedPlan = try MutationPlan.decode(from: Data(contentsOf: planURL))
+        let loadedPlan = try PlanFile.load(path: planURL.path)
 
         let resolution = try await AppleAdapterFactory.resolve(configuration: settings, in: root)
         print("Project: \(resolution.detection.kind.rawValue) — \(resolution.detection.reason)")
@@ -62,9 +62,8 @@ struct ExecutionProfileCommand: AsyncParsableCommand {
         let preview = characteristics.schemataEligibleMutationCount > 0
             ? await SchemataRunOrchestration.preview(
                 SchemataRunOrchestration.Inputs(
-                    plan: loadedPlan, projectRoot: root, kind: resolution.adapter.kind,
-                    scheme: settings.project.scheme, toolchainHash: "preview",
-                    buildArgumentsHash: settings.buildIdentityHash
+                    plan: loadedPlan, invocation: resolution.context, toolchainHash: "preview",
+                    buildArgumentsHash: try settings.buildIdentityHash
                 )
             )
             : nil
